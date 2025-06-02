@@ -4,8 +4,8 @@ services:
     build: .
     container_name: raft_node1
     ports:
-      - "12345:12345/udp"
-    command: ["N1", "12345", "N2@raft_node2:12346", "N3@raft_node3:12347"]
+      - "12345:12345" 
+    command: ["N1", "raft_node1", "12345", "N2@raft_node2:12346", "N3@raft_node3:12347"]
     networks:
       - raft_network
 
@@ -14,8 +14,8 @@ services:
     build: .
     container_name: raft_node2
     ports:
-      - "12346:12346/udp"
-    command: ["N2", "12346", "N1@raft_node1:12345", "N3@raft_node3:12347"]
+      - "12346:12346"
+    command: ["N2", "raft_node2", "12346", "N1@raft_node1:12345", "N3@raft_node3:12347"]
     depends_on:
       - raft_node1
     networks:
@@ -26,8 +26,8 @@ services:
     build: .
     container_name: raft_node3
     ports:
-      - "12347:12347/udp"
-    command: ["N3", "12347", "N1@raft_node1:12345", "N2@raft_node2:12346"]
+      - "12347:12347"
+    command: ["N3", "raft_node3", "12347", "N1@raft_node1:12345", "N2@raft_node2:12346"]
     depends_on:
       - raft_node1
       - raft_node2
