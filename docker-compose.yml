@@ -1,5 +1,6 @@
 services:
   raft_node1:
+    platform: linux/amd64
     build: .
     container_name: raft_node1
     ports:
@@ -9,6 +10,7 @@ services:
       - raft_network
 
   raft_node2:
+    platform: linux/amd64
     build: .
     container_name: raft_node2
     ports:
@@ -20,6 +22,7 @@ services:
       - raft_network
 
   raft_node3:
+    platform: linux/amd64
     build: .
     container_name: raft_node3
     ports:
