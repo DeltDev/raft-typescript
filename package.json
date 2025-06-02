@@ -1,0 +1,29 @@
+{
+  "name": "tugas-besar-sister-envydia",
+  "version": "1.0.0",
+  "description": "��#\u0000 \u0000t\u0000u\u0000g\u0000a\u0000s\u0000-\u0000b\u0000e\u0000s\u0000a\u0000r\u0000-\u0000s\u0000i\u0000s\u0000t\u0000e\u0000r\u0000-\u0000e\u0000n\u0000v\u0000y\u0000d\u0000i\u0000a\u0000\r\u0000 \u0000",
+  "main": "dist/index.js",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "nodemon",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/labsister21/tugas-besar-sister-envydia.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/labsister21/tugas-besar-sister-envydia/issues"
+  },
+  "homepage": "https://github.com/labsister21/tugas-besar-sister-envydia#readme",
+  "devDependencies": {
+    "nodemon": "^3.1.10",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.8.3"
+  }
+}

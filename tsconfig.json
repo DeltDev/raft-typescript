@@ -1,0 +1,18 @@
+{
+  "compilerOptions": {
+    "module": "esnext", // Or "es2020", "es2022", "nodenext"
+    "moduleResolution": "nodenext", // Or "node" - "nodenext" is more modern for ESM
+    "target": "es2020",
+    "esModuleInterop": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "outDir": "./dist",
+    "rootDir": "./src"
+  },
+  "include": ["src/**/*"],
+  "ts-node": {
+    "esm": true, // Crucial: Tell ts-node to operate in ESM mode
+    "experimentalSpecifierResolution": "node" // Often needed for ESM path resolution
+  }
+}
