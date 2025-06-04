@@ -87,6 +87,11 @@ export class RaftNode {
         this.nextIndex = new Map();
         this.matchIndex = new Map();
 
+        this.peers.forEach(peer=> {
+            this.nextIndex.set(peer.id, 1);
+            this.matchIndex.set(peer.id, 0);
+        });
+
         this.tcpServer = net.createServer((socket) => this.handleIncomingConnection(socket));
         this.startServer();
         this.connectToPeers();
@@ -126,7 +131,7 @@ export class RaftNode {
             console.log(`[${this.id}] Connected to peer ${peer.id} (${peer.host}:${peer.port})`);
 
             if (this.nodeState === NodeState.Leader) {
-                this.sendHeartbeatToPeer(peer.id);
+                this.sendAppendEntriesToPeer(peer.id);
             }
         });
 
@@ -426,9 +431,59 @@ export class RaftNode {
                 this.resetElectionTimer();
             }
         }
+        
+        if (args.prevLogIndex > 0 && (this.log.length < args.prevLogIndex || this.log[args.prevLogIndex -1].term !== args.prevLogTerm)){
+            console.log(`[${this.id}] Log inconsistency: prevLogIndex ${args.prevLogIndex} (my length ${this.log.length}) or prevLogTerm mismatch.`);
+            let conflictIndex = this.log.length +1;
+            let conflictTerm = -1;
+            if (this.log.length >= args.prevLogIndex) {
+                // If the entry exists, find the first index whose term is prevLogTerm
+                conflictTerm = this.log[args.prevLogIndex - 1].term;
+                for (let i = 0; i < this.log.length; i++) {
+                    if (this.log[i].term === conflictTerm) {
+                        conflictIndex = i + 1; // 1-indexed
+                        break;
+                    }
+                }
+            }
+            return { term: this.currentTerm, success: false, conflictTerm: conflictTerm, conflictIndex: conflictIndex };
+        }
 
         // TODO: log replication
         // TODO: log consistency check
+        for (let i = 0; i < args.entries.length; i++) {
+            const newEntry = args.entries[i];
+            const logIndex = args.prevLogIndex + 1 + i; //1-indexed
+
+            if (logIndex <= this.log.length) {
+                if (this.log[logIndex - 1].term !== newEntry.term) {
+                    console.log(`[${this.id}] Log conflict at index ${logIndex}. Truncating log from this point.`);
+                    this.log = this.log.slice(0, logIndex - 1);
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        // Append new entries to the log
+        const startIndex = args.prevLogIndex + (this.log.length - args.prevLogIndex);
+        if (startIndex < args.entries.length) {
+            for (let i = startIndex; i < args.entries.length; i++) {
+                this.log.push(args.entries[i]);
+            }
+            console.log(`[${this.id}] Appended ${args.entries.length - startIndex} new entries. Log length: ${this.log.length}`);
+            this.persistState();
+        }
+
+
+        // Update commitIndex
+        if (args.leaderCommit > this.commitIndex) {
+            const lastNewEntryIndex = args.prevLogIndex + args.entries.length;
+            this.commitIndex = Math.min(args.leaderCommit, lastNewEntryIndex);
+            console.log(`[${this.id}] Updated commitIndex to ${this.commitIndex}.`);
+            this.applyCommittedEntries();
+        }
         return { term: this.currentTerm, success: true };
     }
 
@@ -463,38 +518,131 @@ export class RaftNode {
 
         if (reply.term === this.currentTerm) {
             if (reply.success) {
+                const prevNextIndex = this.nextIndex.get(followerId) || 1;
+                const newMatchIndex = prevNextIndex - 1 + ((this.log.length - (prevNextIndex - 1)) || 0); // If no entries sent, it's prevNextIndex-1.
+                this.matchIndex.set(followerId, newMatchIndex);
+                this.nextIndex.set(followerId, newMatchIndex + 1); // Next entry to send is one after matched.
+                console.log(`[${this.id}] AppendEntries successful for follower ${followerId}. matchIndex: ${this.matchIndex.get(followerId)}, nextIndex: ${this.nextIndex.get(followerId)}`);
+                this.checkIfLogEntriesCanBeCommitted();
                 // TODO: 5.3 update nextIndex matchIndex
-                console.log(`[${this.id}] AppendEntries successful for follower ${followerId}`);
+                // console.log(`[${this.id}] AppendEntries successful for follower ${followerId}`);
             } else {
                 // TODO: 5.3 Log inconsistency
                 console.warn(`[${this.id}] AppendEntries failed for follower ${followerId}. Log inconsistency or old term.`);
                 // this.nextIndex.set(followerId, Math.max(1, (this.nextIndex.get(followerId) || 1) - 1));
                 // this.sendAppendEntriesToPeer(followerId);
+                 // If AppendEntries fails because of log inconsistency, decrement nextIndex and retry
+                let newNextIndex = (this.nextIndex.get(followerId) || 1) - 1;
+
+                if (reply.conflictTerm !== undefined && reply.conflictIndex !== undefined) {
+                    // If follower log contains conflictTerm, set nextIndex to the first index for conflictTerm.
+                    // Otherwise, set nextIndex to conflictIndex.
+                    let leaderLastIndexWithConflictTerm = -1;
+                    for (let i = this.log.length - 1; i >= 0; i--) {
+                        if (this.log[i].term === reply.conflictTerm) {
+                            leaderLastIndexWithConflictTerm = i + 1;
+                            break;
+                        }
+                    }
+
+                    if (leaderLastIndexWithConflictTerm > 0) {
+                        newNextIndex = leaderLastIndexWithConflictTerm + 1; // Try sending entries *after* this term's last entry
+                    } else {
+                        newNextIndex = reply.conflictIndex; // Fallback to conflictIndex if term not found
+                    }
+                }
+
+                // Ensure nextIndex is at least 1
+                newNextIndex = Math.max(1, newNextIndex);
+                this.nextIndex.set(followerId, newNextIndex);
+                console.log(`[${this.id}] AppendEntries successful for follower ${followerId}`);
+                this.sendAppendEntriesToPeer(followerId); // Retry immediately
             }
         }
     }
 
+    private checkIfLogEntriesCanBeCommitted(): void {
+        if (this.nodeState !== NodeState.Leader) return;
+
+        const maxIndexToCheck = this.getLastLogIndex();
+
+        for (let N = maxIndexToCheck; N > this.commitIndex; N--) {
+            if (this.log[N - 1] && this.log[N - 1].term === this.currentTerm) {
+                let replicationCount = 1; // Count leader itself
+                this.peers.forEach(peer => {
+                    if ((this.matchIndex.get(peer.id) || 0) >= N) {
+                        replicationCount++;
+                    }
+                });
+
+                const numServers = this.peers.length + 1;
+                const majority = Math.floor(numServers / 2) + 1;
+
+                if (replicationCount >= majority) {
+                    this.commitIndex = N;
+                    console.log(`[${this.id}] Leader committed new entries up to index ${this.commitIndex} for term ${this.currentTerm}.`);
+                    this.applyCommittedEntries();
+                    break;
+                }
+            }
+        }
+    }
+
+    private applyCommittedEntries(): void {
+        // Apply log entries from lastApplied to commitIndex to the state machine
+        while (this.lastApplied < this.commitIndex) {
+            this.lastApplied++;
+            const entryToApply = this.log[this.lastApplied - 1]; // log is 0-indexed
+            console.log(`[${this.id}] Applying log entry at index ${this.lastApplied}:`, entryToApply);
+        }
+    }
 
     private sendHeartbeats(): void {
-        console.log(`[${this.id}] Leader sending heartbeats for term ${this.currentTerm}.`);
-        const heartbeatArgs: AppendEntriesArgs = {
-            term: this.currentTerm,
-            leaderId: this.id,
-        };
-        const message: NetworkMessage = { type: 'appendEntries', senderId: this.id, payload: heartbeatArgs };
+        // console.log(`[${this.id}] Leader sending heartbeats for term ${this.currentTerm}.`);
+        // const heartbeatArgs: AppendEntriesArgs = {
+        //     term: this.currentTerm,
+        //     leaderId: this.id,
+        // };
+        // const message: NetworkMessage = { type: 'appendEntries', senderId: this.id, payload: heartbeatArgs };
+        // this.peers.forEach(peer => {
+        //     this.sendMessageToPeer(peer.id, message);
+        // });
         this.peers.forEach(peer => {
-            this.sendMessageToPeer(peer.id, message);
+            this.sendAppendEntriesToPeer(peer.id);
         });
     }
 
-    private sendHeartbeatToPeer(peerId: string): void {
-        const heartbeatArgs: AppendEntriesArgs = {
+    private sendAppendEntriesToPeer(peerId: string): void {
+        const nextIdx = this.nextIndex.get(peerId) || (this.getLastLogIndex() + 1);
+        const prevLogIdx = nextIdx - 1;
+        const prevLogTerm = this.getLastLogTerm(prevLogIdx);
+        const entriesToSend = this.log.slice(nextIdx - 1); 
+
+        const appendEntriesArgs: AppendEntriesArgs = {
             term: this.currentTerm,
             leaderId: this.id,
+            prevLogIndex: prevLogIdx,
+            prevLogTerm: prevLogTerm,
+            entries: entriesToSend,
+            leaderCommit: this.commitIndex,
         };
-        const message: NetworkMessage = { type: 'appendEntries', senderId: this.id, payload: heartbeatArgs };
+
+        const message: NetworkMessage = { type: 'appendEntries', senderId: this.id, payload: appendEntriesArgs };
         this.sendMessageToPeer(peerId, message);
     }
+
+    private appendLogEntry(entry: LogEntry): void {
+        this.log.push(entry);
+    }
+
+    // private sendHeartbeatToPeer(peerId: string): void {
+    //     const heartbeatArgs: AppendEntriesArgs = {
+    //         term: this.currentTerm,
+    //         leaderId: this.id,
+    //     };
+    //     const message: NetworkMessage = { type: 'appendEntries', senderId: this.id, payload: heartbeatArgs };
+    //     this.sendMessageToPeer(peerId, message);
+    // }
 
 
     private getLastLogIndex(): number {

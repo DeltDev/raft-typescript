@@ -15,15 +15,17 @@ export interface RequestVoteReply {
 export interface AppendEntriesArgs {
     term: number;
     leaderId: string;
-    // prevLogIndex: number;
-    // prevLogTerm: number;
-    // entries: LogEntry[];
-    // leaderCommit: number;
+    prevLogIndex: number;
+    prevLogTerm: number;
+    entries: LogEntry[];
+    leaderCommit: number;
 }
 
 export interface AppendEntriesReply {
     term: number;
     success: boolean;
+    conflictTerm?: number;
+    conflictIndex?: number;
 }
 
 export type RPCMessageType = 'requestVote' | 'requestVoteReply' | 'appendEntries' | 'appendEntriesReply';
