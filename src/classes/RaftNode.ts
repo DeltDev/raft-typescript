@@ -874,7 +874,7 @@ export class RaftNode {
                                 console.error(`[${this.id}] [${this.nodeState}]Invalid 'append' command at log[${this.lastApplied}]: Missing key or value.`);
                             }
                             break;
-                        case 'addNode':
+                        case 'addnode':
                             if (kvCommand.value) {
                                 const [peerId, addr] = kvCommand.value.split('@');
                                 if (peerId && addr) {
@@ -899,7 +899,7 @@ export class RaftNode {
                                 commandResultData = "ERROR: Missing value for addNode.";
                             }
                             break;
-                        case 'removeNode':
+                        case 'removenode':
                             if (kvCommand.key) {
                                 this.requestRemovePeer(kvCommand.key)
                                     .then(success => {
