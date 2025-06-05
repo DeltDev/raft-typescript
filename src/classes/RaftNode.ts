@@ -753,10 +753,65 @@ export class RaftNode {
         }
     }
 
+    private updatePeersFromConfig(newConfig: PeerInfo[]): void {
+        this.peers = newConfig.filter(p => p.id !== this.id);
+        this.peers.forEach(peer => this.establishConnection(peer));
+        for (const peerId of Array.from(this.peerSockets.keys())) {
+            if (!this.peers.find(p => p.id === peerId)) {
+                const socket = this.peerSockets.get(peerId);
+                if (socket) socket.destroy();
+                this.peerSockets.delete(peerId);
+            }
+        }
+    }
+
+    private isConfigChangeCommitted(): boolean {
+        const configChangeIndex = this.getLastLogIndex();
+        const configChangeEntry = this.getLogEntry(configChangeIndex);
+
+        if (!configChangeEntry || !configChangeEntry.configuration || !this.oldConfigurationForJointConsensus) {
+            return false;
+        }
+
+        const countReplicated = (config: PeerInfo[]): number => {
+            let count = 0;
+            for (const peer of config) {
+                const matchIdx = (peer.id === this.id) ? configChangeIndex : (this.matchIndex.get(peer.id) || 0);
+                if (matchIdx >= configChangeIndex) count++;
+            }
+            return count;
+        };
+
+        const majority = (config: PeerInfo[]) => Math.floor(config.length / 2) + 1;
+
+        const oldConfig = this.oldConfigurationForJointConsensus;
+        const newConfig = configChangeEntry.configuration;
+
+        const oldMajority = majority(oldConfig);
+        const newMajority = majority(newConfig);
+
+        const oldCount = countReplicated(oldConfig);
+        const newCount = countReplicated(newConfig);
+
+        return oldCount >= oldMajority && newCount >= newMajority;
+    }
+
     private applyCommittedEntries(): void {
         while (this.lastApplied < this.commitIndex) {
             this.lastApplied++;
             const entryToApply = this.getLogEntry(this.lastApplied);
+            if (entryToApply && entryToApply.type === 'config_change' && entryToApply.configuration) {
+                if (this.isJointConsensusActive) {
+                    this.activeConfiguration = entryToApply.configuration;
+                    if (this.isConfigChangeCommitted()) {
+                        this.committedConfiguration = [...entryToApply.configuration];
+                        this.activeConfiguration = [...entryToApply.configuration];
+                        this.isJointConsensusActive = false;
+                        this.oldConfigurationForJointConsensus = null;
+                        this.updatePeersFromConfig(this.committedConfiguration);
+                    }
+                }
+            }
             if (entryToApply) {
                 const commandInLog = entryToApply.command;
                 let commandResultData: any = "OPERATION_NO_RESULT";
