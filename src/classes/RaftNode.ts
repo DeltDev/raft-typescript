@@ -8,19 +8,12 @@ import {
     RequestVoteReply,
     RPCMessageType
 } from '../interfaces/RPCTypes.js';
-import { LogEntry } from '../interfaces/LogEntry.js';
+import { LogEntry, PeerInfo } from '../interfaces/LogEntry.js';
 import { ClientCommandRequestPayload, ClientReply, ClientRequest, KvStoreCommand, ClientReadRequestPayload } from "../interfaces/ClientTypes.js";
 
 function getRandomElectionTimeout(min: number, max: number): number {
     return Math.floor(Math.random() * (max - min + 1)) + min;
 }
-
-interface PeerInfo {
-    id: string;
-    host: string;
-    port: number;
-}
-
 
 interface InternalRaftCommand {
     type: "NO_OP_LEADER_INIT";
@@ -69,19 +62,39 @@ export class RaftNode {
     private HEARTBEAT_INTERVAL_MS: number = 500;
     private RECONNECT_INTERVAL_MS: number = 1000;
 
+
+    private activeConfiguration: PeerInfo[]; 
+    private committedConfiguration: PeerInfo[]; 
+    private isJointConsensusActive: boolean = false;
+    private oldConfigurationForJointConsensus: PeerInfo[] | null = null; 
+
+
     constructor(id: string, host:string, port: number, peerDetails: string[]) {
         this.id = id;
         this.host = host;
         this.port = port;
 
-        this.peers = peerDetails.map(addrStr => {
+        const allNodesFromDetails = peerDetails.map(addrStr => {
             const [peerId, netAddr] = addrStr.split('@');
-            if (!peerId || !netAddr){ throw new Error(`Invalid peer address format: ${addrStr}`); }
+            if (!peerId || !netAddr) {
+                throw new Error(`Invalid peer address format: ${addrStr}`);
+            }
             const [peerHost, peerPortStr] = netAddr.split(':');
-            const peerPort = parseInt(peerPortStr, 10);
-            if (!peerHost || isNaN(peerPort)){ throw new Error(`Invalid peer host/port: ${netAddr}`); }
+            const peerPort: number = parseInt(peerPortStr, 10);
+            if (!peerHost || isNaN(peerPort)) {
+                throw new Error(`Invalid peer host/port: ${netAddr}`);
+            }
             return { id: peerId, host: peerHost, port: peerPort };
-        }).filter(p => p.id !== this.id);
+        });
+
+        this.peers = allNodesFromDetails.filter(p => p.id !== this.id);
+
+        const selfInfo: PeerInfo = { id: this.id, host: this.host, port: this.port };
+
+        this.committedConfiguration = [...this.peers, selfInfo];
+
+        this.activeConfiguration = [...this.committedConfiguration];
+
 
         this.currentTerm = 0;
         this.votedFor = null;
@@ -125,6 +138,103 @@ export class RaftNode {
         this.tcpServer.listen(this.port, this.host, () => {
             console.log(`[${this.id}] TCP Server listening on ${this.host}:${this.port}`);
         });
+    }
+    
+    public isLeader(){
+        return this.nodeState == NodeState.Leader;
+    }
+
+    public async requestAddPeer(peerInfo: PeerInfo): Promise<boolean> {
+        if (!this.isLeader()) {
+            console.warn(`[${this.id}] Not leader, cannot process addPeer request.`);
+            return false;
+        }
+        if (this.isJointConsensusActive) { 
+            console.warn(`[${this.id}] Another configuration change is already in progress.`);
+            return false;
+        }
+        if (this.committedConfiguration.find(p => p.id === peerInfo.id)) {
+            console.warn(`[${this.id}] Peer ${peerInfo.id} already in configuration.`);
+            return true; 
+        }
+
+        console.log(`[${this.id}] Leader received request to add peer: ${peerInfo.id}`);
+
+        const newConfigIncludingNewPeer = [...this.committedConfiguration, peerInfo];
+        this.oldConfigurationForJointConsensus = [...this.committedConfiguration]; 
+
+        const jointConfigEntry: LogEntry = {
+            term: this.currentTerm,
+            command: null, 
+            type: 'config_change',
+            configuration: newConfigIncludingNewPeer 
+        };
+        this.isJointConsensusActive = true; 
+
+        this.log.push(jointConfigEntry);
+        this.persistState();
+        console.log(`[${this.id}] Leader proposed C_old,new (target: ${newConfigIncludingNewPeer.map(p=>p.id).join(',')}). Log index: ${this.log.length}`);
+
+        this.matchIndex.set(this.id, this.log.length);
+        this.nextIndex.set(this.id, this.log.length + 1);
+
+
+        if (!this.peers.find(p => p.id === peerInfo.id)) {
+            this.peers.push(peerInfo); 
+            this.nextIndex.set(peerInfo.id, this.log.length); 
+            this.matchIndex.set(peerInfo.id, 0);
+            this.establishConnection(peerInfo);
+        }
+
+        this.peers.forEach(peer => {
+            this.sendAppendEntriesToPeer(peer.id);
+        });
+
+        return true;
+    }
+
+    public async requestRemovePeer(peerIdToRemove: string): Promise<boolean> {
+        if (!this.isLeader()) {
+            console.warn(`[${this.id}] Not leader, cannot process removePeer request.`);
+            return false;
+        }
+        if (this.isJointConsensusActive) {
+            console.warn(`[${this.id}] Another configuration change is already in progress.`);
+            return false;
+        }
+        if (!this.committedConfiguration.find(p => p.id === peerIdToRemove)) {
+            console.warn(`[${this.id}] Peer ${peerIdToRemove} not in configuration.`);
+            return true; 
+        }
+        if (peerIdToRemove === this.id) {
+            console.warn(`[${this.id}] Leader cannot remove itself directly using this method. It should step down after new leader is elected from C_new.`);
+            return false;
+        }
+
+        console.log(`[${this.id}] Leader received request to remove peer: ${peerIdToRemove}`);
+
+        const newConfigWithoutPeer = this.committedConfiguration.filter(p => p.id !== peerIdToRemove);
+        this.oldConfigurationForJointConsensus = [...this.committedConfiguration];
+
+        const jointConfigEntry: LogEntry = {
+            term: this.currentTerm,
+            command: null,
+            type: 'config_change',
+            configuration: newConfigWithoutPeer 
+        };
+        this.isJointConsensusActive = true;
+
+        this.log.push(jointConfigEntry);
+        this.persistState();
+        console.log(`[${this.id}] Leader proposed C_old,new (target: ${newConfigWithoutPeer.map(p=>p.id).join(',')}). Log index: ${this.log.length}`);
+
+        this.matchIndex.set(this.id, this.log.length);
+        this.nextIndex.set(this.id, this.log.length + 1);
+
+        this.peers.forEach(peer => {
+            this.sendAppendEntriesToPeer(peer.id);
+        });
+        return true;
     }
 
     private connectToPeers(): void {
@@ -216,7 +326,7 @@ export class RaftNode {
                 try {
                     const message: NetworkMessage = JSON.parse(messageJson);
                     if (message.type === 'clientRequest') {
-                        this.clientSockets.set(socket, message.senderId); // senderId is clientId
+                        this.clientSockets.set(socket, message.senderId);
                     }
                     this.dispatchRpc(message, socket);
                 } catch (error) {
@@ -263,7 +373,6 @@ export class RaftNode {
             const finalBuffer = Buffer.concat([lengthBuffer, messageBuffer]);
             socket.write(finalBuffer, (err) => {
                 if (err) console.error(`[${this.id}] Error sending TCP message to ${peerId}: ${err.message}`);
-                // else console.log(`[${this.id}] Sent ${message.type} to ${peerId}`);
             });
         } else {
             console.warn(`[${this.id}] No active/writable connection to send message to peer ${peerId}. Type: ${message.type}. Queuing message.`);
