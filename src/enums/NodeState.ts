@@ -1,5 +1,5 @@
 export enum NodeState {
-    Follower,
-    Candidate,
-    Leader,
+    Follower="Follower",
+    Candidate="Candidate",
+    Leader="Leader",
 }
