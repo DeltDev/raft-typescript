@@ -216,11 +216,19 @@ async function runCli() {
                     if (!key || value === undefined) { console.log("Usage: append <key> <value>"); break; }
                     command = { operation: 'append', key, value };
                     break;
+                case 'addnode':
+                    if (!key || value === undefined) { console.log("Usage: append <key> <value>"); break; }
+                    command = { operation: 'addnode', key, value };
+                    break;
+                case 'removenode':
+                    if (!key || value === undefined) { console.log("Usage: append <key> <value>"); break; }
+                    command = { operation: 'removenode', key, value };
+                    break;
                 case 'quit':
                     rl.close();
                     return;
                 default:
-                    console.log(`Unknown command: ${op}. Available: ping, get, set, strln, del, append, exit`);
+                    console.log(`Unknown command: ${op}. Available: ping, get, set, strln, del, append, addnode, removenode, quit`);
             }
 
             if (command) {
