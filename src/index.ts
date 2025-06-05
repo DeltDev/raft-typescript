@@ -127,6 +127,28 @@ async function handleCliCommand(line: string) {
                 }
                 printResponse(node.getLog());
                 break;
+            case 'change_membership':
+                if (node.getNodeState() !== NodeState.Leader) {
+                    console.log(`NOT_LEADER. Leader unknown.`);
+                    break;
+                }
+                // Usage: change_membership id1@host:port id2@host:port ...
+                if (args.length < 1) {
+                    console.log('Usage: change_membership id1@host:port ...');
+                    break;
+                }
+                const newPeers = args.map(addrStr => {
+                    const [peerId, netAddr] = addrStr.split('@');
+                    const [peerHost, peerPortStr] = netAddr.split(':');
+                    return { id: peerId, host: peerHost, port: parseInt(peerPortStr, 10) };
+                });
+                try {
+                    await node.changeMembership(newPeers);
+                    console.log('Membership change committed.');
+                } catch (e: any) {
+                    console.error('Error:', e.message);
+                }
+                break;
             case 'exit':
             case 'quit':
                 rl.close();

@@ -593,8 +593,34 @@ export class RaftNode {
             }
         }
     }
+    // private applyToStateMachine(command: any): void {
+    //     const { action, key, value } = command;
+    //     switch (action) {
+    //         case "set":
+    //             this.stateMachine[key] = value;
+    //             break;
+    //         case "append":
+    //             if (!this.stateMachine[key]) this.stateMachine[key] = "";
+    //             this.stateMachine[key] += value;
+    //             break;
+    //         case "del":
+    //             delete this.stateMachine[key];
+    //             break;
+            
+    //     }
+    // }
+    public async changeMembership(newPeers: PeerInfo[]): Promise<void> {
+        if (this.nodeState !== NodeState.Leader) {
+            throw new Error("Only the leader can change membership");
+        }
+        // Phase 1: Joint consensus (old + new)
+        const jointConfig = Array.from(new Set([...this.peers, ...newPeers, { id: this.id, host: this.host, port: this.port }]));
+        await this.handleClientCommand({ action: "config_change", peers: jointConfig });
+        // Phase 2: New config only
+        await this.handleClientCommand({ action: "config_change", peers: newPeers });
+    }
     private applyToStateMachine(command: any): void {
-        const { action, key, value } = command;
+        const { action, key, value, peers } = command;
         switch (action) {
             case "set":
                 this.stateMachine[key] = value;
@@ -606,7 +632,12 @@ export class RaftNode {
             case "del":
                 delete this.stateMachine[key];
                 break;
-            
+            case "config_change":
+                // Update peers (excluding self)
+                this.peers = peers.filter((p: PeerInfo) => p.id !== this.id);
+                // Reconnect to new peers
+                this.connectToPeers();
+                break;
         }
     }
     public handleClientCommand(command: any): Promise<any> {
