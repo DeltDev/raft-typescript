@@ -1,4 +1,5 @@
 import { LogEntry } from "./LogEntry.js";
+import { ClientRequest, ClientReply } from "./ClientTypes.js";
 
 export interface RequestVoteArgs {
     term: number;
@@ -28,10 +29,24 @@ export interface AppendEntriesReply {
     conflictIndex?: number;
 }
 
-export type RPCMessageType = 'requestVote' | 'requestVoteReply' | 'appendEntries' | 'appendEntriesReply';
+export type RPCMessageType =
+    | 'requestVote'
+    | 'requestVoteReply'
+    | 'appendEntries'
+    | 'appendEntriesReply'
+    | 'clientRequest'
+    | 'clientReply';
+
 
 export interface NetworkMessage {
     type: RPCMessageType;
     senderId: string;
-    payload: RequestVoteArgs | RequestVoteReply | AppendEntriesArgs | AppendEntriesReply;
+    targetClientId?: string;
+    payload:
+        | RequestVoteArgs
+        | RequestVoteReply
+        | AppendEntriesArgs
+        | AppendEntriesReply
+        | ClientRequest
+        | ClientReply;
 }

@@ -1,4 +1,4 @@
-import net from 'net'
+import net from 'net';
 import { NodeState } from '../enums/NodeState.js';
 import {
     AppendEntriesArgs,
@@ -9,6 +9,7 @@ import {
     RPCMessageType
 } from '../interfaces/RPCTypes.js';
 import { LogEntry } from '../interfaces/LogEntry.js';
+import { ClientCommandRequestPayload, ClientReply, ClientRequest, KvStoreCommand, ClientReadRequestPayload } from "../interfaces/ClientTypes.js";
 
 function getRandomElectionTimeout(min: number, max: number): number {
     return Math.floor(Math.random() * (max - min + 1)) + min;
@@ -20,6 +21,13 @@ interface PeerInfo {
     port: number;
 }
 
+
+interface InternalRaftCommand {
+    type: "NO_OP_LEADER_INIT";
+    clientId?: string;
+    requestId?: string;
+}
+
 const LENGTH_HEADER_SIZE: number = 4;
 export class RaftNode {
     private id: string;
@@ -29,32 +37,37 @@ export class RaftNode {
 
     private tcpServer: net.Server;
     private peerSockets: Map<string, net.Socket>;
+    private clientSockets: Map<net.Socket, string>;
     private peerDataBuffers: Map<net.Socket, Buffer>;
+    private peerMessageQueues: Map<string, NetworkMessage[]>;
 
     private currentTerm: number;
     private votedFor: string | null;
     private log: LogEntry[];
 
-
     private nodeState: NodeState;
     private commitIndex: number;
     private lastApplied: number;
 
+    private nextIndex: Map<string, number>;
+    private matchIndex: Map<string, number>;
+
 
     private electionTimeoutId: NodeJS.Timeout | null = null;
+    private heartbeatIntervalId: NodeJS.Timeout | null = null;
     private votesReceivedThisTerm: Set<string>;
 
 
-    private heartbeatIntervalId: NodeJS.Timeout | null = null;
-    private nextIndex: Map<string, number>;
-    private matchIndex: Map<string, number>;
+    private keyValueStore: Map<string, string>;
+
+    private clientLastRequest: Map<string, { lastRequestId: string, response: ClientReply }>;
+    private pendingClientCommands: Map<string, { resolve: (value: ClientReply) => void, reject: (reason?: any) => void, term: number, originalClientId: string }>;
+    private lastKnownLeaderId: string | null;
 
     private MIN_ELECTION_TIMEOUT_MS: number = 1500;
     private MAX_ELECTION_TIMEOUT_MS: number = 3000;
     private HEARTBEAT_INTERVAL_MS: number = 500;
-    private RECONNECT_INTERVAL_MS: number = 3000;
-
-    private stateMachine: Record<string, string>;
+    private RECONNECT_INTERVAL_MS: number = 1000;
 
     constructor(id: string, host:string, port: number, peerDetails: string[]) {
         this.id = id;
@@ -63,17 +76,12 @@ export class RaftNode {
 
         this.peers = peerDetails.map(addrStr => {
             const [peerId, netAddr] = addrStr.split('@');
-            if (!peerId || !netAddr){
-                throw new Error(`Invalid peer address format: ${addrStr}`);
-            }
+            if (!peerId || !netAddr){ throw new Error(`Invalid peer address format: ${addrStr}`); }
             const [peerHost, peerPortStr] = netAddr.split(':');
-            const peerPort: number = parseInt(peerPortStr, 10);
-            if (!peerHost || isNaN(peerPort)){
-                throw new Error(`Invalid peer host/port: ${netAddr}`);
-            }
+            const peerPort = parseInt(peerPortStr, 10);
+            if (!peerHost || isNaN(peerPort)){ throw new Error(`Invalid peer host/port: ${netAddr}`); }
             return { id: peerId, host: peerHost, port: peerPort };
         }).filter(p => p.id !== this.id);
-
 
         this.currentTerm = 0;
         this.votedFor = null;
@@ -82,17 +90,24 @@ export class RaftNode {
         this.nodeState = NodeState.Follower;
         this.commitIndex = 0;
         this.lastApplied = 0;
-        this.stateMachine = {};
+        this.keyValueStore = new Map();
 
         this.votesReceivedThisTerm = new Set();
         this.peerSockets = new Map();
+        this.clientSockets = new Map();
         this.peerDataBuffers = new Map();
         this.nextIndex = new Map();
         this.matchIndex = new Map();
+        this.peerMessageQueues = new Map();
+
+        this.clientLastRequest = new Map();
+        this.pendingClientCommands = new Map();
+        this.lastKnownLeaderId = null;
 
         this.peers.forEach(peer=> {
             this.nextIndex.set(peer.id, 1);
             this.matchIndex.set(peer.id, 0);
+            this.peerMessageQueues.set(peer.id, []);
         });
 
         this.tcpServer = net.createServer((socket) => this.handleIncomingConnection(socket));
@@ -107,24 +122,19 @@ export class RaftNode {
         this.tcpServer.on('error', (err) => {
             console.error(`[${this.id}] TCP Server error:\n${err.stack}`);
         });
-
         this.tcpServer.listen(this.port, this.host, () => {
             console.log(`[${this.id}] TCP Server listening on ${this.host}:${this.port}`);
         });
     }
 
     private connectToPeers(): void {
-        this.peers.forEach(peer => {
-            this.establishConnection(peer);
-        });
+        this.peers.forEach(peer => this.establishConnection(peer));
     }
 
     private establishConnection(peer: PeerInfo): void {
         if (this.peerSockets.has(peer.id) && !this.peerSockets.get(peer.id)?.destroyed) {
-            console.log(`[${this.id}] Already connected or connecting to ${peer.id}`);
             return;
         }
-
         console.log(`[${this.id}] Attempting to connect to peer ${peer.id} at ${peer.host}:${peer.port}`);
         const socket = new net.Socket();
         this.peerSockets.set(peer.id, socket);
@@ -132,26 +142,24 @@ export class RaftNode {
 
         socket.connect(peer.port, peer.host, () => {
             console.log(`[${this.id}] Connected to peer ${peer.id} (${peer.host}:${peer.port})`);
-
+            this.processMessageQueueForPeer(peer.id);
             if (this.nodeState === NodeState.Leader) {
                 this.sendAppendEntriesToPeer(peer.id);
             }
         });
-
-        socket.on('data', (data) => {
-            this.handleData(socket, data, peer.id);
-        });
-
+        socket.on('data', (data) => this.handleData(socket, data, peer.id));
         socket.on('error', (err) => {
-            console.error(`[${this.id}] Connection error with peer ${peer.id} (${peer.host}:${peer.port}): ${err.message}`);
+            if (err.message.includes('ECONNREFUSED')) {
+                console.warn(`[${this.id}] Connection refused by peer ${peer.id} (${peer.host}:${peer.port}). Will retry.`);
+            } else {
+                console.error(`[${this.id}] Connection error with peer ${peer.id} (${peer.host}:${peer.port}): ${err.message}`);
+            }
             this.handlePeerDisconnect(peer, socket);
         });
-
         socket.on('close', () => {
             console.log(`[${this.id}] Connection closed with peer ${peer.id} (${peer.host}:${peer.port})`);
             this.handlePeerDisconnect(peer, socket);
         });
-
         socket.on('end', () => {
             console.log(`[${this.id}] Peer ${peer.id} disconnected (END event).`);
             this.handlePeerDisconnect(peer, socket);
@@ -163,56 +171,53 @@ export class RaftNode {
             this.peerSockets.delete(peer.id);
         }
         this.peerDataBuffers.delete(socket);
-        socket.destroy();
-
+        if (!socket.destroyed) socket.destroy();
+        if (this.tcpServer === null) return;
 
         console.log(`[${this.id}] Attempting to reconnect to ${peer.id} in ${this.RECONNECT_INTERVAL_MS / 1000}s`);
-        setTimeout(() => this.establishConnection(peer), this.RECONNECT_INTERVAL_MS);
+        setTimeout(() => {
+            if (this.tcpServer === null) return;
+            this.establishConnection(peer);
+        }, this.RECONNECT_INTERVAL_MS);
     }
-
 
     private handleIncomingConnection(socket: net.Socket): void {
         const remoteAddress = `${socket.remoteAddress}:${socket.remotePort}`;
         console.log(`[${this.id}] Incoming connection from ${remoteAddress}`);
         this.peerDataBuffers.set(socket, Buffer.alloc(0));
-
-        socket.on('data', (data) => {
-            this.handleData(socket, data, "unknown_incoming");
-        });
-
+        socket.on('data', (data) => this.handleData(socket, data, "unknown_incoming"));
         socket.on('error', (err) => {
             console.error(`[${this.id}] Error on incoming connection from ${remoteAddress}: ${err.message}`);
             this.peerDataBuffers.delete(socket);
-            socket.destroy();
+            const clientId = this.clientSockets.get(socket); if (clientId) this.clientSockets.delete(socket);
+            if (!socket.destroyed) socket.destroy();
         });
-
         socket.on('close', () => {
             console.log(`[${this.id}] Incoming connection closed from ${remoteAddress}`);
             this.peerDataBuffers.delete(socket);
+            const clientId = this.clientSockets.get(socket); if (clientId) this.clientSockets.delete(socket);
         });
         socket.on('end', () => {
             console.log(`[${this.id}] Incoming connection ended from ${remoteAddress}`);
             this.peerDataBuffers.delete(socket);
+            const clientId = this.clientSockets.get(socket); if (clientId) this.clientSockets.delete(socket);
         });
     }
 
     private handleData(socket: net.Socket, data: Buffer, peerIdHint: string): void {
-        let buffer = this.peerDataBuffers.get(socket);
-        if (!buffer) {
-            console.error(`[${this.id}] No buffer found for socket from ${peerIdHint}. This shouldn't happen.`);
-            buffer = Buffer.alloc(0);
-        }
+        let buffer = this.peerDataBuffers.get(socket) || Buffer.alloc(0);
         buffer = Buffer.concat([buffer, data]);
-
         while (buffer.length >= LENGTH_HEADER_SIZE) {
             const messageLength = buffer.readUInt32BE(0);
             if (buffer.length >= LENGTH_HEADER_SIZE + messageLength) {
                 const messageJson = buffer.subarray(LENGTH_HEADER_SIZE, LENGTH_HEADER_SIZE + messageLength).toString('utf-8');
                 buffer = buffer.subarray(LENGTH_HEADER_SIZE + messageLength);
                 this.peerDataBuffers.set(socket, buffer);
-
                 try {
                     const message: NetworkMessage = JSON.parse(messageJson);
+                    if (message.type === 'clientRequest') {
+                        this.clientSockets.set(socket, message.senderId); // senderId is clientId
+                    }
                     this.dispatchRpc(message, socket);
                 } catch (error) {
                     console.error(`[${this.id}] Failed to parse JSON message from ${peerIdHint}: ${messageJson}`, error);
@@ -224,6 +229,29 @@ export class RaftNode {
         }
     }
 
+    private processMessageQueueForPeer(peerId: string): void {
+        const queue = this.peerMessageQueues.get(peerId);
+        const socket = this.peerSockets.get(peerId);
+        if (queue && queue.length > 0 && socket && !socket.destroyed && socket.writable) {
+            console.log(`[${this.id}] Processing ${queue.length} queued messages for ${peerId}`);
+            while(queue.length > 0) {
+                const message = queue.shift();
+                if (message) {
+                    const messageJson = JSON.stringify(message);
+                    const messageBuffer = Buffer.from(messageJson, 'utf-8');
+                    const lengthBuffer = Buffer.alloc(LENGTH_HEADER_SIZE);
+                    lengthBuffer.writeUInt32BE(messageBuffer.length, 0);
+                    const finalBuffer = Buffer.concat([lengthBuffer, messageBuffer]);
+                    socket.write(finalBuffer, (err) => {
+                        if (err) {
+                            console.error(`[${this.id}] Error sending queued TCP message to ${peerId}: ${err.message}`);
+                            queue.unshift(message);
+                        }
+                    });
+                }
+            }
+        }
+    }
 
     private sendMessageToPeer(peerId: string, message: NetworkMessage): void {
         const socket = this.peerSockets.get(peerId);
@@ -232,58 +260,108 @@ export class RaftNode {
             const messageBuffer = Buffer.from(messageJson, 'utf-8');
             const lengthBuffer = Buffer.alloc(LENGTH_HEADER_SIZE);
             lengthBuffer.writeUInt32BE(messageBuffer.length, 0);
-
             const finalBuffer = Buffer.concat([lengthBuffer, messageBuffer]);
             socket.write(finalBuffer, (err) => {
-                if (err) {
-                    console.error(`[${this.id}] Error sending TCP message to ${peerId}: `, err.message);
-                } else {
-                    console.log(`[${this.id}] Sent ${message.type} to ${peerId}`);
-                }
+                if (err) console.error(`[${this.id}] Error sending TCP message to ${peerId}: ${err.message}`);
+                // else console.log(`[${this.id}] Sent ${message.type} to ${peerId}`);
             });
         } else {
-            console.warn(`[${this.id}] No active connection to send message to peer ${peerId}. Message type: ${message.type}. Attempting to reconnect.`);
+            console.warn(`[${this.id}] No active/writable connection to send message to peer ${peerId}. Type: ${message.type}. Queuing message.`);
+            const queue = this.peerMessageQueues.get(peerId) || [];
+            queue.push(message);
+            this.peerMessageQueues.set(peerId, queue);
             const peerInfo = this.peers.find(p => p.id === peerId);
-            if (peerInfo) {
+            if (peerInfo && (!this.peerSockets.has(peerId) || this.peerSockets.get(peerId)?.destroyed)) {
                 this.establishConnection(peerInfo);
-            } else {
-                console.error(`[${this.id}] Peer info not found for ${peerId} to attempt reconnection.`);
             }
         }
     }
 
-    private dispatchRpc(message: NetworkMessage, socket: net.Socket): void {
-        const { type, payload, senderId } = message;
-        if (payload.term > this.currentTerm) {
-            console.log(`[${this.id}] RPC term (${payload.term}) from ${senderId} > current term (${this.currentTerm}). Updating term & becoming Follower.`);
-            this.becomeFollower(payload.term, true);
+    private sendReplyToClient(clientId: string, reply: ClientReply): void {
+        let clientSocket: net.Socket | undefined;
+        for (const [socket, cId] of this.clientSockets.entries()) {
+            if (cId === clientId) { clientSocket = socket; break; }
         }
+        if (clientSocket && !clientSocket.destroyed && clientSocket.writable) {
+            const networkMessage: NetworkMessage = {
+                type: 'clientReply', senderId: this.id, targetClientId: clientId, payload: reply,
+            };
+            const messageJson = JSON.stringify(networkMessage);
+            const messageBuffer = Buffer.from(messageJson, 'utf-8');
+            const lengthBuffer = Buffer.alloc(LENGTH_HEADER_SIZE);
+            lengthBuffer.writeUInt32BE(messageBuffer.length, 0);
+            const finalBuffer = Buffer.concat([lengthBuffer, messageBuffer]);
+            clientSocket.write(finalBuffer, (err) => {
+                if (err) console.error(`[${this.id}] Error sending client reply to ${clientId}: ${err.message}`);
+                // else console.log(`[${this.id}] Sent clientReply to ${clientId}`);
+            });
+        } else {
+            console.warn(`[${this.id}] No active connection found for clientId ${clientId} to send reply.`);
+        }
+    }
 
-        let replyPayload;
-        let replyType: RPCMessageType | null = null;
+    private dispatchRpc(message: NetworkMessage, receivedOnSocket: net.Socket): void {
+        const { type, payload, senderId } = message;
+
+        if (type !== 'clientRequest' && type !== 'clientReply') {
+            const rpcPayload = payload as RequestVoteArgs | AppendEntriesArgs;
+            if (rpcPayload.term > this.currentTerm) {
+                console.log(`[${this.id}] Raft RPC term (${rpcPayload.term}) from ${senderId} > current term (${this.currentTerm}). Updating term & becoming Follower.`);
+                this.becomeFollower(rpcPayload.term, true);
+                if (type === 'appendEntries') {
+                    this.lastKnownLeaderId = (payload as AppendEntriesArgs).leaderId;
+                }
+            }
+        }
 
         switch (type) {
             case 'requestVote':
-                replyPayload = this.handleRequestVote(payload as RequestVoteArgs);
-                replyType = 'requestVoteReply';
+                this.sendMessageToPeer(senderId, {type: 'requestVoteReply', senderId: this.id, payload: this.handleRequestVote(payload as RequestVoteArgs) });
                 break;
             case 'requestVoteReply':
                 this.processRequestVoteReply(payload as RequestVoteReply, senderId);
                 break;
             case 'appendEntries':
-                replyPayload = this.handleAppendEntries(payload as AppendEntriesArgs);
-                replyType = 'appendEntriesReply';
+                if ((payload as AppendEntriesArgs).term >= this.currentTerm) {
+                    this.lastKnownLeaderId = (payload as AppendEntriesArgs).leaderId;
+                }
+                this.sendMessageToPeer(senderId, {type: 'appendEntriesReply', senderId: this.id, payload: this.handleAppendEntries(payload as AppendEntriesArgs)});
                 break;
             case 'appendEntriesReply':
                 this.processAppendEntriesReply(payload as AppendEntriesReply, senderId);
                 break;
+            case 'clientRequest':
+                const clientRequestPayload = payload as ClientRequest;
+                if (clientRequestPayload.type === 'command') {
+                    this.handleClientCommand(clientRequestPayload.payload as ClientCommandRequestPayload);
+                } else if (clientRequestPayload.type === 'read') {
+                    const readQueryPayload = clientRequestPayload.payload as ClientReadRequestPayload;
+                    if (this.nodeState !== NodeState.Leader) {
+                        const readErrorReply: ClientReply = {
+                            originalRequestId: readQueryPayload.requestId, success: false,
+                            error: `Node ${this.id} is not leader. Try ${this.getLeaderHint() || 'unknown'}.`,
+                            leaderHint: this.getLeaderHint(), processedBy: this.id,
+                        };
+                        this.sendReplyToClient(senderId, readErrorReply);
+                    } else {
+
+                        console.log(`[${this.id}] Leader received client read request from ${senderId} (ReqID: ${readQueryPayload.requestId}). Processing as command.`);
+                        this.handleClientCommand({
+                            clientId: readQueryPayload.clientId,
+                            requestId: readQueryPayload.requestId,
+                            command: readQueryPayload.query
+                        });
+                    }
+                }
+                break;
             default:
-                console.warn(`[${this.id}] Received unknown RPC type: ${type}`);
+                console.warn(`[${this.id}] Received unknown RPC type: ${(message as any).type}`);
         }
-        if (replyPayload && replyType) {
-            const replyMessage: NetworkMessage = { type: replyType, senderId: this.id, payload: replyPayload };
-            this.sendMessageToPeer(senderId, replyMessage);
-        }
+    }
+
+    private getLeaderHint(): string | undefined {
+        if (this.nodeState === NodeState.Leader) return this.id;
+        return this.lastKnownLeaderId || undefined;
     }
 
     private persistState(): void {
@@ -291,19 +369,19 @@ export class RaftNode {
     }
 
     private becomeFollower(newTerm: number, persist: boolean): void {
-        const oldState: NodeState = this.nodeState;
+        const oldState = this.nodeState;
+        const termChanged = newTerm > this.currentTerm;
+        if (this.nodeState === NodeState.Leader && (termChanged || oldState !== NodeState.Follower)) {
+            this.rejectPendingClientCommands("Lost leadership or new term.");
+        }
         this.nodeState = NodeState.Follower;
-        if (newTerm > this.currentTerm) {
-            this.currentTerm = newTerm;
-            this.votedFor = null;
-        } else if (newTerm < this.currentTerm) {
-            console.warn(`[${this.id}] Attempted to become follower with an older term ${newTerm} than current ${this.currentTerm}.`);
+        if (termChanged) {
+            this.currentTerm = newTerm; this.votedFor = null; this.lastKnownLeaderId = null;
         }
         this.votesReceivedThisTerm.clear();
-        if (persist) this.persistState();
-        this.clearHeartbeatTimer();
-        this.resetElectionTimer();
-        if (oldState !== NodeState.Follower || (newTerm > this.currentTerm && this.currentTerm !== newTerm)) {
+        if (persist && termChanged) this.persistState();
+        this.clearHeartbeatTimer(); this.resetElectionTimer();
+        if (oldState !== NodeState.Follower || termChanged) {
             console.log(`[${this.id}] Became Follower. Term: ${this.currentTerm}. Was ${NodeState[oldState]}`);
         }
     }
@@ -315,20 +393,18 @@ export class RaftNode {
         this.votedFor = this.id;
         this.votesReceivedThisTerm.clear();
         this.votesReceivedThisTerm.add(this.id);
+        this.lastKnownLeaderId = null;
         this.persistState();
         console.log(`[${this.id}] Became Candidate, starting election for term ${this.currentTerm}.`);
         this.resetElectionTimer();
         const lastLogIdx = this.getLastLogIndex();
-        const lastLogTermVal = this.getLastLogTerm(lastLogIdx);
+        const lastLogTermVal = this.getLogEntryTerm(lastLogIdx);
         const requestVoteArgs: RequestVoteArgs = {
-            term: this.currentTerm,
-            candidateId: this.id,
-            lastLogIndex: lastLogIdx,
-            lastLogTerm: lastLogTermVal,
+            term: this.currentTerm, candidateId: this.id,
+            lastLogIndex: lastLogIdx, lastLogTerm: lastLogTermVal,
         };
         const message: NetworkMessage = { type: 'requestVote', senderId: this.id, payload: requestVoteArgs };
         this.peers.forEach(peer => {
-            console.log(`[${this.id}] Sending RequestVote to ${peer.id} for term ${this.currentTerm}`);
             this.sendMessageToPeer(peer.id, message);
         });
         this.checkForElectionWin();
@@ -341,14 +417,36 @@ export class RaftNode {
         }
         this.clearElectionTimer();
         this.nodeState = NodeState.Leader;
+        this.lastKnownLeaderId = this.id;
         console.log(`[${this.id}] ****** Became LEADER for term ${this.currentTerm}! ******`);
-
         this.peers.forEach(peer => {
             this.nextIndex.set(peer.id, this.getLastLogIndex() + 1);
             this.matchIndex.set(peer.id, 0);
         });
 
-        // TODO: (8) Commit a no-op entry at the start of its term
+        const noOpInternalCommand: InternalRaftCommand = {
+            type: "NO_OP_LEADER_INIT",
+            clientId: `_internal_leader_${this.id}`,
+            requestId: `no_op_term_${this.currentTerm}_${Date.now()}`
+        };
+        const noOpLogCommand: ClientCommandRequestPayload = {
+            clientId: noOpInternalCommand.clientId!,
+            requestId: noOpInternalCommand.requestId!,
+            command: { operation: 'ping', type: 'NO_OP_LEADER_INIT'} as any
+        };
+        const noOpEntry: LogEntry = { term: this.currentTerm, command: noOpLogCommand };
+
+        this.log.push(noOpEntry);
+        this.persistState();
+        const noOpIndex = this.getLastLogIndex();
+        this.matchIndex.set(this.id, noOpIndex);
+        console.log(`[${this.id}] Leader appended NO_OP_LEADER_INIT (as ping command) entry at index ${noOpIndex} for term ${this.currentTerm}.`);
+
+        new Promise<ClientReply>((resolve, reject) => {
+            this.pendingClientCommands.set(noOpLogCommand.requestId, { resolve, reject, term: this.currentTerm, originalClientId: noOpLogCommand.clientId });
+        });
+
+
         this.sendHeartbeats();
         this.startHeartbeatTimer();
     }
@@ -363,31 +461,16 @@ export class RaftNode {
             }
         }, timeout);
     }
-
-    private clearElectionTimer(): void {
-        if (this.electionTimeoutId) {
-            clearTimeout(this.electionTimeoutId);
-            this.electionTimeoutId = null;
-        }
-    }
+    private clearElectionTimer(): void { if (this.electionTimeoutId) clearTimeout(this.electionTimeoutId); this.electionTimeoutId = null; }
 
     private startHeartbeatTimer(): void {
         this.clearHeartbeatTimer();
         this.heartbeatIntervalId = setInterval(() => {
-            if (this.nodeState === NodeState.Leader) {
-                this.sendHeartbeats();
-            } else {
-                this.clearHeartbeatTimer();
-            }
+            if (this.nodeState === NodeState.Leader) this.sendHeartbeats();
+            else this.clearHeartbeatTimer();
         }, this.HEARTBEAT_INTERVAL_MS);
     }
-
-    private clearHeartbeatTimer(): void {
-        if (this.heartbeatIntervalId) {
-            clearInterval(this.heartbeatIntervalId);
-            this.heartbeatIntervalId = null;
-        }
-    }
+    private clearHeartbeatTimer(): void { if (this.heartbeatIntervalId) clearInterval(this.heartbeatIntervalId); this.heartbeatIntervalId = null; }
 
     public handleRequestVote(args: RequestVoteArgs): RequestVoteReply {
         if (args.term < this.currentTerm) {
@@ -412,52 +495,39 @@ export class RaftNode {
             console.log(`[${this.id}] AE Rejected: term ${args.term} < currentTerm ${this.currentTerm} from ${args.leaderId}`);
             return { term: this.currentTerm, success: false };
         }
-
+        this.lastKnownLeaderId = args.leaderId;
         if (this.nodeState === NodeState.Candidate && args.term === this.currentTerm) {
-            console.log(`[${this.id}] Candidate received AppendEntries from valid leader ${args.leaderId} in term ${this.currentTerm}. Converting to Follower.`);
+            console.log(`[${this.id}] Candidate received AE from valid leader ${args.leaderId} in term ${this.currentTerm}. Converting to Follower.`);
             this.becomeFollower(args.term, true);
         }
-
-        if (this.nodeState === NodeState.Follower) {
-            if (args.term >= this.currentTerm) {
-                console.log(`[${this.id}] Follower received AppendEntries/Heartbeat from Leader ${args.leaderId} in term ${args.term}. Resetting election timer.`);
-                this.resetElectionTimer();
-            }
+        if (this.nodeState === NodeState.Follower && args.term >= this.currentTerm) {
+            this.resetElectionTimer();
         }
 
         if (args.prevLogIndex > 0) {
             const localPrevEntry = this.getLogEntry(args.prevLogIndex);
             if (!localPrevEntry || localPrevEntry.term !== args.prevLogTerm) {
                 console.log(`[${this.id}] AE Rejected: Log inconsistency. prevLogIndex: ${args.prevLogIndex}, prevLogTerm: ${args.prevLogTerm}. My log at [${args.prevLogIndex}]: ${JSON.stringify(localPrevEntry)}. From ${args.leaderId}`);
-                let conflictT = -1;
-                let conflictIdx = args.prevLogIndex;
-
+                let conflictT = -1; let conflictIdx = args.prevLogIndex;
                 if (localPrevEntry) {
                     conflictT = localPrevEntry.term;
                     for (let i = args.prevLogIndex -1; i >=0; i--) {
-                        if (this.log[i].term !== conflictT) {
-                            conflictIdx = i + 2;
-                            break;
-                        }
+                        if (this.log[i].term !== conflictT) { conflictIdx = i + 2; break; }
                         if (i === 0) conflictIdx = 1;
                     }
-                } else {
-                    conflictIdx = this.getLastLogIndex() + 1;
-                }
+                } else { conflictIdx = this.getLastLogIndex() + 1; }
                 return { term: this.currentTerm, success: false, conflictTerm: conflictT !== -1 ? conflictT : undefined, conflictIndex: conflictIdx };
             }
         }
-        let newEntriesAppended = false;
-        let currentLogIndex = args.prevLogIndex;
 
+        let newEntriesAppended = false;
         for (let i = 0; i < args.entries.length; i++) {
             const newEntry = args.entries[i];
-            currentLogIndex++;
-
-            if (currentLogIndex <= this.log.length) {
-                if (this.log[currentLogIndex - 1].term !== newEntry.term) {
-                    console.log(`[${this.id}] Log conflict at index ${currentLogIndex}. Existing term: ${this.log[currentLogIndex - 1].term}, New term: ${newEntry.term}. Truncating log.`);
-                    this.log.splice(currentLogIndex - 1);
+            const logIndexToConsider = args.prevLogIndex + 1 + i;
+            if (logIndexToConsider <= this.log.length) {
+                if (this.log[logIndexToConsider - 1].term !== newEntry.term) {
+                    console.log(`[${this.id}] Log conflict at index ${logIndexToConsider}. Existing term: ${this.log[logIndexToConsider - 1].term}, New term: ${newEntry.term}. Truncating log.`);
+                    this.log.splice(logIndexToConsider - 1);
                     this.log.push(newEntry);
                     newEntriesAppended = true;
                 }
@@ -466,20 +536,20 @@ export class RaftNode {
                 newEntriesAppended = true;
             }
         }
-
         if (newEntriesAppended) {
             this.persistState();
             console.log(`[${this.id}] Log updated based on entries from ${args.leaderId}. New log length: ${this.log.length}`);
         }
 
         if (args.leaderCommit > this.commitIndex) {
-            const highestPossibleCommit = args.prevLogIndex + args.entries.length;
-            this.commitIndex = Math.min(args.leaderCommit, highestPossibleCommit);
-            console.log(`[${this.id}] Follower updated commitIndex to ${this.commitIndex} based on leaderCommit ${args.leaderCommit}`);
+            const indexOfLastNewEntryInRPC = args.prevLogIndex + args.entries.length;
+            this.commitIndex = Math.min(args.leaderCommit, indexOfLastNewEntryInRPC);
+            // console.log(`[${this.id}] Follower updated commitIndex to ${this.commitIndex} based on leaderCommit ${args.leaderCommit}`);
             this.applyCommittedEntries();
         }
         return { term: this.currentTerm, success: true };
     }
+
     public processAppendEntriesReply(reply: AppendEntriesReply, followerId: string): void {
         if (this.nodeState !== NodeState.Leader) return;
         if (reply.term < this.currentTerm) {
@@ -492,84 +562,55 @@ export class RaftNode {
         }
 
         if (reply.term === this.currentTerm) {
+            const prevNextIndexForFollower = this.nextIndex.get(followerId);
             if (reply.success) {
-                this.matchIndex.set(followerId, this.getLastLogIndex());
-                this.nextIndex.set(followerId, this.getLastLogIndex() + 1);
-                console.log(`[${this.id}] AppendEntries successful for follower ${followerId}. Updated matchIndex: ${this.matchIndex.get(followerId)}, nextIndex: ${this.nextIndex.get(followerId)}`);
+                const newMatchIndex = this.getLastLogIndex();
+                this.matchIndex.set(followerId, newMatchIndex);
+                this.nextIndex.set(followerId, newMatchIndex + 1);
+                // console.log(`[${this.id}] AppendEntries successful for follower ${followerId}. Updated matchIndex: ${newMatchIndex}, nextIndex: ${newMatchIndex + 1}`);
                 this.checkIfLogEntriesCanBeCommitted();
             } else {
-                let newNextIndex;
+                let newNextIdx;
                 if (reply.conflictTerm !== undefined && reply.conflictIndex !== undefined) {
                     console.log(`[${this.id}] AE failed for ${followerId} due to conflict. Follower conflictTerm: ${reply.conflictTerm}, conflictIndex: ${reply.conflictIndex}`);
-                    let leaderIndexForConflictTerm:number = -1;
+                    let leaderIndexForConflictTerm = -1;
                     if (reply.conflictTerm !== -1) {
                         for (let i = this.log.length - 1; i >= 0; i--) {
                             if (this.log[i].term === reply.conflictTerm) {
-                                leaderIndexForConflictTerm = i + 1;
-                                break;
+                                leaderIndexForConflictTerm = i + 1; break;
                             }
                         }
                     }
-
                     if (leaderIndexForConflictTerm > 0) {
-                        newNextIndex = leaderIndexForConflictTerm + 1;
+                        newNextIdx = leaderIndexForConflictTerm + 1;
                     } else {
-                        newNextIndex = reply.conflictIndex;
+                        newNextIdx = reply.conflictIndex;
                     }
                 } else {
-
-                    newNextIndex = (this.nextIndex.get(followerId) || 1) - 1;
+                    newNextIdx = (this.nextIndex.get(followerId) || 1) - 1;
                 }
-                newNextIndex = Math.max(1, newNextIndex);
-                this.nextIndex.set(followerId, newNextIndex);
-                console.warn(`[${this.id}] AppendEntries failed for follower ${followerId}. New nextIndex: ${newNextIndex}. Retrying.`);
+                newNextIdx = Math.max(1, newNextIdx);
+                this.nextIndex.set(followerId, newNextIdx);
+                console.warn(`[${this.id}] AppendEntries failed for follower ${followerId}. New nextIndex for ${followerId}: ${newNextIdx}. Retrying.`);
                 this.sendAppendEntriesToPeer(followerId);
             }
-        }
-    }
-    private checkForElectionWin(): void {
-        const numServers = this.peers.length + 1;
-        const majority = Math.floor(numServers / 2) + 1;
-        if (this.votesReceivedThisTerm.size >= majority) {
-            if (this.nodeState === NodeState.Candidate) {
-                this.becomeLeader();
-            }
-        }
-    }
-
-    public processRequestVoteReply(reply: RequestVoteReply, voterId: string): void {
-        if (this.nodeState !== NodeState.Candidate || reply.term < this.currentTerm) return;
-        if (reply.term > this.currentTerm) {
-            this.becomeFollower(reply.term, true);
-            return;
-        }
-        if (reply.term === this.currentTerm && reply.voteGranted) {
-            this.votesReceivedThisTerm.add(voterId);
-            console.log(`[${this.id}] Vote GRANTED by ${voterId} for term ${this.currentTerm}. Votes: ${this.votesReceivedThisTerm.size}/${this.peers.length + 1}`);
-            this.checkForElectionWin();
-        } else if (reply.term === this.currentTerm && !reply.voteGranted) {
-            console.log(`[${this.id}] Vote DENIED by ${voterId} for term ${this.currentTerm}.`);
         }
     }
 
 
     private checkIfLogEntriesCanBeCommitted(): void {
         if (this.nodeState !== NodeState.Leader) return;
-
-        const maxIndexToCheck = this.getLastLogIndex();
-
-        for (let N:number = maxIndexToCheck; N > this.commitIndex; N--) {
-            if (this.log[N - 1] && this.log[N - 1].term === this.currentTerm) {
+        for (let N:number = this.getLastLogIndex(); N > this.commitIndex; N--) {
+            const entryN = this.getLogEntry(N);
+            if (entryN && entryN.term === this.currentTerm) {
                 let replicationCount: number = 1;
                 this.peers.forEach(peer => {
                     if ((this.matchIndex.get(peer.id) || 0) >= N) {
                         replicationCount++;
                     }
                 });
-
                 const numServers: number = this.peers.length + 1;
                 const majority: number = Math.floor(numServers / 2) + 1;
-
                 if (replicationCount >= majority) {
                     this.commitIndex = N;
                     console.log(`[${this.id}] Leader committed new entries up to index ${this.commitIndex} for term ${this.currentTerm}.`);
@@ -585,140 +626,148 @@ export class RaftNode {
             this.lastApplied++;
             const entryToApply = this.getLogEntry(this.lastApplied);
             if (entryToApply) {
-                this.applyToStateMachine(entryToApply.command)
-                console.log(`[${this.id}] Applied log[${this.lastApplied}] to state machine: ${JSON.stringify(entryToApply.command)}. State: ${JSON.stringify(this.stateMachine)}`);
-            } else {
-                console.error(`[${this.id}] Error: Trying to apply non-existent log entry at index ${this.lastApplied}`);
-                break;
-            }
+                const commandInLog = entryToApply.command;
+                let commandResultData: any = "OPERATION_NO_RESULT";
+                let clientCommandPayload: ClientCommandRequestPayload | undefined = undefined;
+
+                if (commandInLog && (commandInLog as ClientCommandRequestPayload).command &&
+                    ((commandInLog as ClientCommandRequestPayload).command as any).type === "NO_OP_LEADER_INIT") {
+                    console.log(`[${this.id}] Applied log[${this.lastApplied}] (Leader NO_OP_LEADER_INIT).`);
+                    commandResultData = "NO_OP_APPLIED";
+                    clientCommandPayload = commandInLog as ClientCommandRequestPayload;
+                } else if (commandInLog && (commandInLog as ClientCommandRequestPayload).command) {
+                    clientCommandPayload = commandInLog as ClientCommandRequestPayload;
+                    const kvCommand = clientCommandPayload.command as KvStoreCommand;
+                    // console.log(`[${this.id}] Applying client command log[${this.lastApplied}]: ${JSON.stringify(kvCommand)}`);
+                    switch (kvCommand.operation) {
+                        case 'set':
+                            if (kvCommand.key !== undefined && kvCommand.value !== undefined) { this.keyValueStore.set(kvCommand.key, kvCommand.value); commandResultData = "OK"; }
+                            else { commandResultData = "ERROR: Missing key/value for set"; } break;
+                        case 'get': commandResultData = this.keyValueStore.get(kvCommand.key!) || ""; break;
+                        case 'del': const v = this.keyValueStore.get(kvCommand.key!); this.keyValueStore.delete(kvCommand.key!); commandResultData = v || ""; break;
+                        case 'strln': const s = this.keyValueStore.get(kvCommand.key!); commandResultData = s ? s.length : 0; break;
+                        case 'append':
+                            if (kvCommand.key !== undefined && kvCommand.value !== undefined) { const ev = this.keyValueStore.get(kvCommand.key!) || ""; this.keyValueStore.set(kvCommand.key!, ev + kvCommand.value); commandResultData = "OK"; }
+                            else { commandResultData = "ERROR: Missing key/value for append"; } break;
+                        case 'ping': commandResultData = "PONG"; break;
+                        default: console.warn(`[${this.id}] Unknown KvStoreCommand type: ${(kvCommand as any).operation}`); commandResultData = "ERROR: Unknown operation";
+                    }
+                    if (kvCommand.operation !== 'ping' && (kvCommand as any).type !== "NO_OP_LEADER_INIT") {
+                        console.log(`[${this.id}] Applied log[${this.lastApplied}] (${kvCommand.operation}) to state machine. Key: ${kvCommand.key}, Value: ${this.keyValueStore.get(kvCommand.key!)}`);
+                    } else if (kvCommand.operation === 'ping' && (kvCommand as any).type !== "NO_OP_LEADER_INIT") {
+                        console.log(`[${this.id}] Applied log[${this.lastApplied}] (ping). Responded PONG.`);
+                    }
+                } else { console.error(`[${this.id}] Unrecognized command structure in log at index ${this.lastApplied}:`, commandInLog); }
+
+                if (clientCommandPayload && clientCommandPayload.clientId && clientCommandPayload.requestId) {
+                    const replyToCache: ClientReply = {
+                        originalRequestId: clientCommandPayload.requestId, success: !commandResultData.toString().startsWith("ERROR"),
+                        data: commandResultData, processedBy: this.id
+                    };
+                    this.clientLastRequest.set(clientCommandPayload.clientId, { lastRequestId: clientCommandPayload.requestId, response: replyToCache });
+                    const pending = this.pendingClientCommands.get(clientCommandPayload.requestId);
+                    if (pending && pending.term === entryToApply.term) {
+                        pending.resolve(replyToCache); this.pendingClientCommands.delete(clientCommandPayload.requestId);
+                    }
+                }
+            } else { console.error(`[${this.id}] Error: Trying to apply non-existent log entry at index ${this.lastApplied}`); break; }
         }
     }
-    private applyToStateMachine(command: any): void {
-        const { action, key, value } = command;
-        switch (action) {
-            case "set":
-                this.stateMachine[key] = value;
-                break;
-            case "append":
-                if (!this.stateMachine[key]) this.stateMachine[key] = "";
-                this.stateMachine[key] += value;
-                break;
-            case "del":
-                delete this.stateMachine[key];
-                break;
-            
-        }
-    }
-    public handleClientCommand(command: any): Promise<any> {
+
+    public handleClientCommand(payload: ClientCommandRequestPayload): Promise<ClientReply> {
         if (this.nodeState !== NodeState.Leader) {
-            console.warn(`[${this.id}] Non-leader received client command. Ignoring. Current state: ${NodeState[this.nodeState]}`);
-            return Promise.reject(new Error(`Node ${this.getId()} is not a leader. Current leader unknown or election in progress.`));
+            const leaderId = this.getLeaderHint();
+            console.warn(`[${this.id}] Non-leader received client command from ${payload.clientId}. Replying with redirect hint to ${leaderId || 'unknown'}.`);
+            const reply: ClientReply = {
+                originalRequestId: payload.requestId, success: false,
+                error: `Node ${this.id} is not leader. Current state: ${NodeState[this.nodeState]}. Try ${leaderId || 'another node'}.`,
+                leaderHint: leaderId, processedBy: this.id,
+            };
+            return Promise.resolve(reply);
         }
-        const newEntry: LogEntry = { term: this.currentTerm, command: command };
+
+        const lastReqInfo = this.clientLastRequest.get(payload.clientId);
+        if (lastReqInfo && lastReqInfo.lastRequestId === payload.requestId) {
+            console.log(`[${this.id}] Client command from ${payload.clientId} (ReqID: ${payload.requestId}) already processed. Sending cached response.`);
+            return Promise.resolve(lastReqInfo.response);
+        }
+
+        const newEntry: LogEntry = { term: this.currentTerm, command: payload };
         this.log.push(newEntry);
         this.persistState();
         const newEntryIndex = this.getLastLogIndex();
-        console.log(`[${this.id}] Leader received command, appended to log at index ${newEntryIndex}: ${JSON.stringify(command)}`);
+        console.log(`[${this.id}] Leader received command from ${payload.clientId} (ReqID: ${payload.requestId}), appended to log at index ${newEntryIndex}: ${JSON.stringify(payload.command)}`);
         this.matchIndex.set(this.id, newEntryIndex);
-        this.peers.forEach(peer => {
-            this.sendAppendEntriesToPeer(peer.id);
+
+        const promise = new Promise<ClientReply>((resolve, reject) => {
+            this.pendingClientCommands.set(payload.requestId, { resolve, reject, term: this.currentTerm, originalClientId: payload.clientId });
         });
 
+        const commandTimeout = 7000;
+        const timeoutId = setTimeout(() => {
+            if (this.pendingClientCommands.has(payload.requestId)) {
+                const pending = this.pendingClientCommands.get(payload.requestId)!;
+                pending.reject(new Error(`Timeout waiting for command (ReqID: ${payload.requestId}) commitment after ${commandTimeout}ms.`));
+                this.pendingClientCommands.delete(payload.requestId);
+                console.warn(`[${this.id}] Timed out client command from ${payload.clientId} (ReqID: ${payload.requestId})`);
+            }
+        }, commandTimeout);
+        promise.finally(() => clearTimeout(timeoutId));
 
-        return new Promise((resolve, reject) => {
-            const startTime = Date.now();
-            const timeoutDuration = 5000;
-            const checkCommit = () => {
-                if (this.commitIndex >= newEntryIndex) {
-                    if (this.lastApplied >= newEntryIndex) {
-                        resolve({ success: true, message: "Command committed and applied", entryIndex: newEntryIndex, leaderId: this.id });
-                    } else {
-                        if (Date.now() - startTime > timeoutDuration) reject(new Error(`Timeout waiting for command application at index ${newEntryIndex}`));
-                        else setTimeout(checkCommit, 30);
-                    }
-                } else if (this.nodeState !== NodeState.Leader || this.currentTerm !== newEntry.term) {
-                    reject(new Error(`Leadership changed or new term (current: T${this.currentTerm}, entry: T${newEntry.term}), command (idx ${newEntryIndex}) may not have been committed by this leader.`));
-                } else if (Date.now() - startTime > timeoutDuration) {
-                    reject(new Error(`Timeout waiting for command commitment at index ${newEntryIndex}`));
-                } else {
-                    setTimeout(checkCommit, 30);
-                }
-            };
-            checkCommit();
-        });
+        this.peers.forEach(peer => this.sendAppendEntriesToPeer(peer.id));
+        if (this.peers.length === 0) this.checkIfLogEntriesCanBeCommitted();
+
+        return promise;
     }
 
-    private sendHeartbeats(): void {
-        // console.log(`[${this.id}] Leader sending heartbeats for term ${this.currentTerm}.`);
-        // const heartbeatArgs: AppendEntriesArgs = {
-        //     term: this.currentTerm,
-        //     leaderId: this.id,
-        // };
-        // const message: NetworkMessage = { type: 'appendEntries', senderId: this.id, payload: heartbeatArgs };
-        // this.peers.forEach(peer => {
-        //     this.sendMessageToPeer(peer.id, message);
-        // });
-        this.peers.forEach(peer => {
-            this.sendAppendEntriesToPeer(peer.id);
+    private rejectPendingClientCommands(reason: string): void {
+        this.pendingClientCommands.forEach((pending, requestId) => {
+            console.warn(`[${this.id}] Rejecting pending client command (ReqID: ${requestId}, Client: ${pending.originalClientId}) due to: ${reason}`);
+            pending.reject(new Error(reason));
         });
+        this.pendingClientCommands.clear();
     }
+
+    private sendHeartbeats(): void { this.peers.forEach(peer => this.sendAppendEntriesToPeer(peer.id)); }
 
     private sendAppendEntriesToPeer(peerId: string): void {
-        const nextIdx = this.nextIndex.get(peerId) || (this.getLastLogIndex() + 1);
+        if (this.nodeState !== NodeState.Leader) return;
+        const nextIdx = this.nextIndex.get(peerId) || 1;
         const prevLogIdx = nextIdx - 1;
-        const prevLogTerm = this.getLastLogTerm(prevLogIdx);
-        const entriesToSend = this.log.slice(nextIdx - 1); 
-
+        const prevLogTerm = this.getLogEntryTerm(prevLogIdx);
+        const entriesToSend: LogEntry[] = [];
+        if (this.getLastLogIndex() >= nextIdx) {
+            for (let i = nextIdx; i <= this.getLastLogIndex(); i++) {
+                const entry = this.getLogEntry(i);
+                if (entry) entriesToSend.push(entry);
+                else { console.error(`[${this.id}] Log entry missing at index ${i} for ${peerId}`); break; }
+            }
+        }
         const appendEntriesArgs: AppendEntriesArgs = {
-            term: this.currentTerm,
-            leaderId: this.id,
-            prevLogIndex: prevLogIdx,
-            prevLogTerm: prevLogTerm,
-            entries: entriesToSend,
-            leaderCommit: this.commitIndex,
+            term: this.currentTerm, leaderId: this.id,
+            prevLogIndex: prevLogIdx, prevLogTerm: prevLogTerm,
+            entries: entriesToSend, leaderCommit: this.commitIndex,
         };
-
         const message: NetworkMessage = { type: 'appendEntries', senderId: this.id, payload: appendEntriesArgs };
         this.sendMessageToPeer(peerId, message);
     }
 
-    private appendLogEntry(entry: LogEntry): void {
-        this.log.push(entry);
-    }
-
-    // private sendHeartbeatToPeer(peerId: string): void {
-    //     const heartbeatArgs: AppendEntriesArgs = {
-    //         term: this.currentTerm,
-    //         leaderId: this.id,
-    //     };
-    //     const message: NetworkMessage = { type: 'appendEntries', senderId: this.id, payload: heartbeatArgs };
-    //     this.sendMessageToPeer(peerId, message);
-    // }
-
     private getLogEntry(index: number): LogEntry | null {
-        if (index > 0 && index <= this.log.length) {
-            return this.log[index - 1];
-        }
+        if (index > 0 && index <= this.log.length) return this.log[index - 1];
         return null;
     }
-
     private getLogEntryTerm(index: number): number {
         if (index === 0) return 0;
         const entry = this.getLogEntry(index);
         return entry ? entry.term : 0;
     }
-
-    private getLastLogIndex(): number {
-        return this.log.length;
-    }
-
+    private getLastLogIndex(): number { return this.log.length; }
     private getLastLogTerm(index?: number): number {
         const logIndex = index === undefined ? this.getLastLogIndex() : index;
         if (logIndex === 0 || this.log.length === 0) return 0;
         if (logIndex > this.log.length || logIndex < 1) return 0;
         return this.log[logIndex - 1].term;
     }
-
     private isCandidateLogUpToDate(candidateLastLogIndex: number, candidateLastLogTerm: number): boolean {
         const myLastLogIndex = this.getLastLogIndex();
         const myLastLogTerm = this.getLastLogTerm(myLastLogIndex);
@@ -726,29 +775,50 @@ export class RaftNode {
         if (candidateLastLogTerm < myLastLogTerm) return false;
         return candidateLastLogIndex >= myLastLogIndex;
     }
-
+    private checkForElectionWin(): void {
+        const numServers = this.peers.length + 1;
+        const majority = Math.floor(numServers / 2) + 1;
+        if (this.votesReceivedThisTerm.size >= majority) {
+            if (this.nodeState === NodeState.Candidate) {
+                this.becomeLeader();
+            }
+        }
+    }
+    public processRequestVoteReply(reply: RequestVoteReply, voterId: string): void {
+        if (this.nodeState !== NodeState.Candidate || reply.term < this.currentTerm) return;
+        if (reply.term > this.currentTerm) {
+            this.becomeFollower(reply.term, true);
+            return;
+        }
+        if (reply.term === this.currentTerm && reply.voteGranted) {
+            this.votesReceivedThisTerm.add(voterId);
+            console.log(`[${this.id}] Vote GRANTED by ${voterId} for term ${this.currentTerm}. Votes: ${this.votesReceivedThisTerm.size}/${this.peers.length + 1}`);
+            this.checkForElectionWin();
+        } else if (reply.term === this.currentTerm && !reply.voteGranted) {
+            console.log(`[${this.id}] Vote DENIED by ${voterId} for term ${this.currentTerm}.`);
+        }
+    }
     public stop(): void {
         console.log(`[${this.id}] Stopping node...`);
+        this.tcpServer = null as any;
         this.clearElectionTimer();
         this.clearHeartbeatTimer();
+        this.rejectPendingClientCommands("Node stopping.");
         this.peerSockets.forEach(socket => socket.destroy());
         this.peerSockets.clear();
-        this.tcpServer.close(() => {
-            console.log(`[${this.id}] TCP server closed.`);
-        });
+        this.clientSockets.forEach((_clientId, socket) => socket.destroy());
+        this.clientSockets.clear();
+        const server = this.tcpServer;
+        if (server) {
+            server.close(() => {
+                console.log(`[${this.id}] TCP server closed.`);
+            });
+        }
     }
-    public getId(): string {
-        return this.id;
-    }
-    public getStateMachineState(): Record<string, string> {
-        return {...this.stateMachine};
-    }
-    public getCommitIndex(): number {
-        return this.commitIndex;
-    }
-    public getLog(): LogEntry[] {
-        return [...this.log];
-    }
+    public getId(): string { return this.id; }
+    public getStateMachineState(): [string, string][] { return Array.from(this.keyValueStore.entries()); }
+    public getCommitIndex(): number { return this.commitIndex; }
+    public getLog(): LogEntry[] { return [...this.log]; }
     public getNodeState(): NodeState { return this.nodeState; }
     public getCurrentTerm(): number { return this.currentTerm; }
 }
