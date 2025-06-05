@@ -8,7 +8,9 @@ services:
     command: ["N1", "raft_node1", "12345", "N2@raft_node2:12346", "N3@raft_node3:12347"]
     networks:
       - raft_network
-
+    stdin_open: true
+    tty: true
+    
   raft_node2:
     platform: linux/amd64
     build: .
@@ -20,6 +22,8 @@ services:
       - raft_node1
     networks:
       - raft_network
+    stdin_open: true
+    tty: true
 
   raft_node3:
     platform: linux/amd64
@@ -33,6 +37,8 @@ services:
       - raft_node2
     networks:
       - raft_network
+    stdin_open: true
+    tty: true
 
 networks:
   raft_network:

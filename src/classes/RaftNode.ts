@@ -54,7 +54,7 @@ export class RaftNode {
     private HEARTBEAT_INTERVAL_MS: number = 500;
     private RECONNECT_INTERVAL_MS: number = 3000;
 
-    private stateMachine: any[];
+    private stateMachine: Record<string, string>;
 
     constructor(id: string, host:string, port: number, peerDetails: string[]) {
         this.id = id;
@@ -82,7 +82,7 @@ export class RaftNode {
         this.nodeState = NodeState.Follower;
         this.commitIndex = 0;
         this.lastApplied = 0;
-        this.stateMachine = [];
+        this.stateMachine = {};
 
         this.votesReceivedThisTerm = new Set();
         this.peerSockets = new Map();
@@ -585,12 +585,28 @@ export class RaftNode {
             this.lastApplied++;
             const entryToApply = this.getLogEntry(this.lastApplied);
             if (entryToApply) {
-                this.stateMachine.push(entryToApply.command);
+                this.applyToStateMachine(entryToApply.command)
                 console.log(`[${this.id}] Applied log[${this.lastApplied}] to state machine: ${JSON.stringify(entryToApply.command)}. State: ${JSON.stringify(this.stateMachine)}`);
             } else {
                 console.error(`[${this.id}] Error: Trying to apply non-existent log entry at index ${this.lastApplied}`);
                 break;
             }
+        }
+    }
+    private applyToStateMachine(command: any): void {
+        const { action, key, value } = command;
+        switch (action) {
+            case "set":
+                this.stateMachine[key] = value;
+                break;
+            case "append":
+                if (!this.stateMachine[key]) this.stateMachine[key] = "";
+                this.stateMachine[key] += value;
+                break;
+            case "del":
+                delete this.stateMachine[key];
+                break;
+            
         }
     }
     public handleClientCommand(command: any): Promise<any> {
@@ -724,8 +740,8 @@ export class RaftNode {
     public getId(): string {
         return this.id;
     }
-    public getStateMachineState(): any[] {
-        return [...this.stateMachine];
+    public getStateMachineState(): Record<string, string> {
+        return {...this.stateMachine};
     }
     public getCommitIndex(): number {
         return this.commitIndex;
