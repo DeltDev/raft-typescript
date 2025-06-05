@@ -1,4 +1,4 @@
-export type KvStoreCommandType = 'set' | 'get' | 'del' | 'strln' | 'append' | 'ping' | 'quit';
+export type KvStoreCommandType = 'set' | 'get' | 'del' | 'strln' | 'append' | 'ping' | 'quit' | 'addNode' | 'removeNode';
 
 export interface KvStoreCommand {
     operation: KvStoreCommandType;

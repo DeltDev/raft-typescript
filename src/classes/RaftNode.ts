@@ -874,6 +874,44 @@ export class RaftNode {
                                 console.error(`[${this.id}] [${this.nodeState}]Invalid 'append' command at log[${this.lastApplied}]: Missing key or value.`);
                             }
                             break;
+                        case 'addNode':
+                            if (kvCommand.value) {
+                                const [peerId, addr] = kvCommand.value.split('@');
+                                if (peerId && addr) {
+                                    const [host, portStr] = addr.split(':');
+                                    const port = parseInt(portStr, 10);
+                                    if (host && !isNaN(port)) {
+                                        const newPeer: PeerInfo = { id: peerId, host, port };
+                                        this.requestAddPeer(newPeer)
+                                            .then(success => {
+                                                commandResultData = success ? "OK" : "ERROR: Failed to add node.";
+                                            })
+                                            .catch(err => {
+                                                commandResultData = "ERROR: " + err.message;
+                                            });
+                                    } else {
+                                        commandResultData = "ERROR: Invalid host or port for addNode.";
+                                    }
+                                } else {
+                                    commandResultData = "ERROR: Invalid value format for addNode. Use nodeId@host:port";
+                                }
+                            } else {
+                                commandResultData = "ERROR: Missing value for addNode.";
+                            }
+                            break;
+                        case 'removeNode':
+                            if (kvCommand.key) {
+                                this.requestRemovePeer(kvCommand.key)
+                                    .then(success => {
+                                        commandResultData = success ? "OK" : "ERROR: Failed to remove node.";
+                                    })
+                                    .catch(err => {
+                                        commandResultData = "ERROR: " + err.message;
+                                    });
+                            } else {
+                                commandResultData = "ERROR: Missing key (nodeId) for removeNode.";
+                            }
+                            break;
                         case 'ping':
                             commandResultData = "PONG";
                             break;

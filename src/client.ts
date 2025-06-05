@@ -216,6 +216,14 @@ async function runCli() {
                     if (!key || value === undefined) { console.log("Usage: append <key> <value>"); break; }
                     command = { operation: 'append', key, value };
                     break;
+                case 'addNode':
+                    if (!key || value === undefined) { console.log("Usage: append <key> <value>"); break; }
+                    command = { operation: 'addNode', key, value };
+                    break;
+                case 'removeNode':
+                    if (!key || value === undefined) { console.log("Usage: append <key> <value>"); break; }
+                    command = { operation: 'removeNode', key, value };
+                    break;
                 case 'quit':
                     rl.close();
                     return;
