@@ -54,6 +54,8 @@ export class RaftNode {
     private HEARTBEAT_INTERVAL_MS: number = 500;
     private RECONNECT_INTERVAL_MS: number = 3000;
 
+    private stateMachine: any[];
+
     constructor(id: string, host:string, port: number, peerDetails: string[]) {
         this.id = id;
         this.host = host;
@@ -65,7 +67,7 @@ export class RaftNode {
                 throw new Error(`Invalid peer address format: ${addrStr}`);
             }
             const [peerHost, peerPortStr] = netAddr.split(':');
-            const peerPort = parseInt(peerPortStr, 10);
+            const peerPort: number = parseInt(peerPortStr, 10);
             if (!peerHost || isNaN(peerPort)){
                 throw new Error(`Invalid peer host/port: ${netAddr}`);
             }
@@ -80,8 +82,9 @@ export class RaftNode {
         this.nodeState = NodeState.Follower;
         this.commitIndex = 0;
         this.lastApplied = 0;
-        this.votesReceivedThisTerm = new Set();
+        this.stateMachine = [];
 
+        this.votesReceivedThisTerm = new Set();
         this.peerSockets = new Map();
         this.peerDataBuffers = new Map();
         this.nextIndex = new Map();
@@ -210,10 +213,6 @@ export class RaftNode {
 
                 try {
                     const message: NetworkMessage = JSON.parse(messageJson);
-                    const actualPeerId = message.senderId;
-                    if (!this.peerSockets.has(actualPeerId) && socket.remoteAddress) {
-
-                    }
                     this.dispatchRpc(message, socket);
                 } catch (error) {
                     console.error(`[${this.id}] Failed to parse JSON message from ${peerIdHint}: ${messageJson}`, error);
@@ -255,9 +254,8 @@ export class RaftNode {
 
     private dispatchRpc(message: NetworkMessage, socket: net.Socket): void {
         const { type, payload, senderId } = message;
-
         if (payload.term > this.currentTerm) {
-            console.log(`[${this.id}] RPC term (${payload.term}) from ${senderId} is greater than current term (${this.currentTerm}). Updating term and becoming Follower.`);
+            console.log(`[${this.id}] RPC term (${payload.term}) from ${senderId} > current term (${this.currentTerm}). Updating term & becoming Follower.`);
             this.becomeFollower(payload.term, true);
         }
 
@@ -282,13 +280,8 @@ export class RaftNode {
             default:
                 console.warn(`[${this.id}] Received unknown RPC type: ${type}`);
         }
-
         if (replyPayload && replyType) {
-            const replyMessage: NetworkMessage = {
-                type: replyType,
-                senderId: this.id,
-                payload: replyPayload,
-            };
+            const replyMessage: NetworkMessage = { type: replyType, senderId: this.id, payload: replyPayload };
             this.sendMessageToPeer(senderId, replyMessage);
         }
     }
@@ -298,7 +291,7 @@ export class RaftNode {
     }
 
     private becomeFollower(newTerm: number, persist: boolean): void {
-        const oldState = this.nodeState;
+        const oldState: NodeState = this.nodeState;
         this.nodeState = NodeState.Follower;
         if (newTerm > this.currentTerm) {
             this.currentTerm = newTerm;
@@ -350,7 +343,6 @@ export class RaftNode {
         this.nodeState = NodeState.Leader;
         console.log(`[${this.id}] ****** Became LEADER for term ${this.currentTerm}! ******`);
 
-        // Init nextIndex matchIndex (5.3)
         this.peers.forEach(peer => {
             this.nextIndex.set(peer.id, this.getLastLogIndex() + 1);
             this.matchIndex.set(peer.id, 0);
@@ -363,7 +355,7 @@ export class RaftNode {
 
     private resetElectionTimer(): void {
         this.clearElectionTimer();
-        const timeout = getRandomElectionTimeout(this.MIN_ELECTION_TIMEOUT_MS, this.MAX_ELECTION_TIMEOUT_MS);
+        const timeout:number = getRandomElectionTimeout(this.MIN_ELECTION_TIMEOUT_MS, this.MAX_ELECTION_TIMEOUT_MS);
         this.electionTimeoutId = setTimeout(() => {
             if (this.nodeState === NodeState.Follower || this.nodeState === NodeState.Candidate) {
                 console.log(`[${this.id}] Election timeout reached (${timeout}ms). Current state: ${NodeState[this.nodeState]}. Starting new election.`);
@@ -401,7 +393,7 @@ export class RaftNode {
         if (args.term < this.currentTerm) {
             return { term: this.currentTerm, voteGranted: false };
         }
-        let grantVote = false;
+        let grantVote:boolean = false;
         const candidateLogIsUpToDate = this.isCandidateLogUpToDate(args.lastLogIndex, args.lastLogTerm);
         if ((this.votedFor === null || this.votedFor === args.candidateId) && candidateLogIsUpToDate) {
             this.votedFor = args.candidateId;
@@ -417,6 +409,7 @@ export class RaftNode {
 
     public handleAppendEntries(args: AppendEntriesArgs): AppendEntriesReply {
         if (args.term < this.currentTerm) {
+            console.log(`[${this.id}] AE Rejected: term ${args.term} < currentTerm ${this.currentTerm} from ${args.leaderId}`);
             return { term: this.currentTerm, success: false };
         }
 
@@ -431,62 +424,109 @@ export class RaftNode {
                 this.resetElectionTimer();
             }
         }
-        
-        if (args.prevLogIndex > 0 && (this.log.length < args.prevLogIndex || this.log[args.prevLogIndex -1].term !== args.prevLogTerm)){
-            console.log(`[${this.id}] Log inconsistency: prevLogIndex ${args.prevLogIndex} (my length ${this.log.length}) or prevLogTerm mismatch.`);
-            let conflictIndex = this.log.length +1;
-            let conflictTerm = -1;
-            if (this.log.length >= args.prevLogIndex) {
-                // If the entry exists, find the first index whose term is prevLogTerm
-                conflictTerm = this.log[args.prevLogIndex - 1].term;
-                for (let i = 0; i < this.log.length; i++) {
-                    if (this.log[i].term === conflictTerm) {
-                        conflictIndex = i + 1; // 1-indexed
-                        break;
-                    }
-                }
-            }
-            return { term: this.currentTerm, success: false, conflictTerm: conflictTerm, conflictIndex: conflictIndex };
-        }
 
-        // TODO: log replication
-        // TODO: log consistency check
+        if (args.prevLogIndex > 0) {
+            const localPrevEntry = this.getLogEntry(args.prevLogIndex);
+            if (!localPrevEntry || localPrevEntry.term !== args.prevLogTerm) {
+                console.log(`[${this.id}] AE Rejected: Log inconsistency. prevLogIndex: ${args.prevLogIndex}, prevLogTerm: ${args.prevLogTerm}. My log at [${args.prevLogIndex}]: ${JSON.stringify(localPrevEntry)}. From ${args.leaderId}`);
+                let conflictT = -1;
+                let conflictIdx = args.prevLogIndex;
+
+                if (localPrevEntry) {
+                    conflictT = localPrevEntry.term;
+                    for (let i = args.prevLogIndex -1; i >=0; i--) {
+                        if (this.log[i].term !== conflictT) {
+                            conflictIdx = i + 2;
+                            break;
+                        }
+                        if (i === 0) conflictIdx = 1;
+                    }
+                } else {
+                    conflictIdx = this.getLastLogIndex() + 1;
+                }
+                return { term: this.currentTerm, success: false, conflictTerm: conflictT !== -1 ? conflictT : undefined, conflictIndex: conflictIdx };
+            }
+        }
+        let newEntriesAppended = false;
+        let currentLogIndex = args.prevLogIndex;
+
         for (let i = 0; i < args.entries.length; i++) {
             const newEntry = args.entries[i];
-            const logIndex = args.prevLogIndex + 1 + i; //1-indexed
+            currentLogIndex++;
 
-            if (logIndex <= this.log.length) {
-                if (this.log[logIndex - 1].term !== newEntry.term) {
-                    console.log(`[${this.id}] Log conflict at index ${logIndex}. Truncating log from this point.`);
-                    this.log = this.log.slice(0, logIndex - 1);
-                    break;
+            if (currentLogIndex <= this.log.length) {
+                if (this.log[currentLogIndex - 1].term !== newEntry.term) {
+                    console.log(`[${this.id}] Log conflict at index ${currentLogIndex}. Existing term: ${this.log[currentLogIndex - 1].term}, New term: ${newEntry.term}. Truncating log.`);
+                    this.log.splice(currentLogIndex - 1);
+                    this.log.push(newEntry);
+                    newEntriesAppended = true;
                 }
             } else {
-                break;
+                this.log.push(newEntry);
+                newEntriesAppended = true;
             }
         }
 
-        // Append new entries to the log
-        const startIndex = args.prevLogIndex + (this.log.length - args.prevLogIndex);
-        if (startIndex < args.entries.length) {
-            for (let i = startIndex; i < args.entries.length; i++) {
-                this.log.push(args.entries[i]);
-            }
-            console.log(`[${this.id}] Appended ${args.entries.length - startIndex} new entries. Log length: ${this.log.length}`);
+        if (newEntriesAppended) {
             this.persistState();
+            console.log(`[${this.id}] Log updated based on entries from ${args.leaderId}. New log length: ${this.log.length}`);
         }
 
-
-        // Update commitIndex
         if (args.leaderCommit > this.commitIndex) {
-            const lastNewEntryIndex = args.prevLogIndex + args.entries.length;
-            this.commitIndex = Math.min(args.leaderCommit, lastNewEntryIndex);
-            console.log(`[${this.id}] Updated commitIndex to ${this.commitIndex}.`);
+            const highestPossibleCommit = args.prevLogIndex + args.entries.length;
+            this.commitIndex = Math.min(args.leaderCommit, highestPossibleCommit);
+            console.log(`[${this.id}] Follower updated commitIndex to ${this.commitIndex} based on leaderCommit ${args.leaderCommit}`);
             this.applyCommittedEntries();
         }
         return { term: this.currentTerm, success: true };
     }
+    public processAppendEntriesReply(reply: AppendEntriesReply, followerId: string): void {
+        if (this.nodeState !== NodeState.Leader) return;
+        if (reply.term < this.currentTerm) {
+            console.log(`[${this.id}] Ignoring stale AppendEntriesReply from ${followerId} for term ${reply.term}`);
+            return;
+        }
+        if (reply.term > this.currentTerm) {
+            this.becomeFollower(reply.term, true);
+            return;
+        }
 
+        if (reply.term === this.currentTerm) {
+            if (reply.success) {
+                this.matchIndex.set(followerId, this.getLastLogIndex());
+                this.nextIndex.set(followerId, this.getLastLogIndex() + 1);
+                console.log(`[${this.id}] AppendEntries successful for follower ${followerId}. Updated matchIndex: ${this.matchIndex.get(followerId)}, nextIndex: ${this.nextIndex.get(followerId)}`);
+                this.checkIfLogEntriesCanBeCommitted();
+            } else {
+                let newNextIndex;
+                if (reply.conflictTerm !== undefined && reply.conflictIndex !== undefined) {
+                    console.log(`[${this.id}] AE failed for ${followerId} due to conflict. Follower conflictTerm: ${reply.conflictTerm}, conflictIndex: ${reply.conflictIndex}`);
+                    let leaderIndexForConflictTerm:number = -1;
+                    if (reply.conflictTerm !== -1) {
+                        for (let i = this.log.length - 1; i >= 0; i--) {
+                            if (this.log[i].term === reply.conflictTerm) {
+                                leaderIndexForConflictTerm = i + 1;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (leaderIndexForConflictTerm > 0) {
+                        newNextIndex = leaderIndexForConflictTerm + 1;
+                    } else {
+                        newNextIndex = reply.conflictIndex;
+                    }
+                } else {
+
+                    newNextIndex = (this.nextIndex.get(followerId) || 1) - 1;
+                }
+                newNextIndex = Math.max(1, newNextIndex);
+                this.nextIndex.set(followerId, newNextIndex);
+                console.warn(`[${this.id}] AppendEntries failed for follower ${followerId}. New nextIndex: ${newNextIndex}. Retrying.`);
+                this.sendAppendEntriesToPeer(followerId);
+            }
+        }
+    }
     private checkForElectionWin(): void {
         const numServers = this.peers.length + 1;
         const majority = Math.floor(numServers / 2) + 1;
@@ -498,10 +538,11 @@ export class RaftNode {
     }
 
     public processRequestVoteReply(reply: RequestVoteReply, voterId: string): void {
-        if (this.nodeState !== NodeState.Candidate || reply.term < this.currentTerm) {
+        if (this.nodeState !== NodeState.Candidate || reply.term < this.currentTerm) return;
+        if (reply.term > this.currentTerm) {
+            this.becomeFollower(reply.term, true);
             return;
         }
-
         if (reply.term === this.currentTerm && reply.voteGranted) {
             this.votesReceivedThisTerm.add(voterId);
             console.log(`[${this.id}] Vote GRANTED by ${voterId} for term ${this.currentTerm}. Votes: ${this.votesReceivedThisTerm.size}/${this.peers.length + 1}`);
@@ -511,72 +552,23 @@ export class RaftNode {
         }
     }
 
-    private processAppendEntriesReply(reply: AppendEntriesReply, followerId: string): void {
-        if (this.nodeState !== NodeState.Leader) {
-            return;
-        }
-
-        if (reply.term === this.currentTerm) {
-            if (reply.success) {
-                const prevNextIndex = this.nextIndex.get(followerId) || 1;
-                const newMatchIndex = prevNextIndex - 1 + ((this.log.length - (prevNextIndex - 1)) || 0); // If no entries sent, it's prevNextIndex-1.
-                this.matchIndex.set(followerId, newMatchIndex);
-                this.nextIndex.set(followerId, newMatchIndex + 1); // Next entry to send is one after matched.
-                console.log(`[${this.id}] AppendEntries successful for follower ${followerId}. matchIndex: ${this.matchIndex.get(followerId)}, nextIndex: ${this.nextIndex.get(followerId)}`);
-                this.checkIfLogEntriesCanBeCommitted();
-                // TODO: 5.3 update nextIndex matchIndex
-                // console.log(`[${this.id}] AppendEntries successful for follower ${followerId}`);
-            } else {
-                // TODO: 5.3 Log inconsistency
-                console.warn(`[${this.id}] AppendEntries failed for follower ${followerId}. Log inconsistency or old term.`);
-                // this.nextIndex.set(followerId, Math.max(1, (this.nextIndex.get(followerId) || 1) - 1));
-                // this.sendAppendEntriesToPeer(followerId);
-                 // If AppendEntries fails because of log inconsistency, decrement nextIndex and retry
-                let newNextIndex = (this.nextIndex.get(followerId) || 1) - 1;
-
-                if (reply.conflictTerm !== undefined && reply.conflictIndex !== undefined) {
-                    // If follower log contains conflictTerm, set nextIndex to the first index for conflictTerm.
-                    // Otherwise, set nextIndex to conflictIndex.
-                    let leaderLastIndexWithConflictTerm = -1;
-                    for (let i = this.log.length - 1; i >= 0; i--) {
-                        if (this.log[i].term === reply.conflictTerm) {
-                            leaderLastIndexWithConflictTerm = i + 1;
-                            break;
-                        }
-                    }
-
-                    if (leaderLastIndexWithConflictTerm > 0) {
-                        newNextIndex = leaderLastIndexWithConflictTerm + 1; // Try sending entries *after* this term's last entry
-                    } else {
-                        newNextIndex = reply.conflictIndex; // Fallback to conflictIndex if term not found
-                    }
-                }
-
-                // Ensure nextIndex is at least 1
-                newNextIndex = Math.max(1, newNextIndex);
-                this.nextIndex.set(followerId, newNextIndex);
-                console.log(`[${this.id}] AppendEntries successful for follower ${followerId}`);
-                this.sendAppendEntriesToPeer(followerId); // Retry immediately
-            }
-        }
-    }
 
     private checkIfLogEntriesCanBeCommitted(): void {
         if (this.nodeState !== NodeState.Leader) return;
 
         const maxIndexToCheck = this.getLastLogIndex();
 
-        for (let N = maxIndexToCheck; N > this.commitIndex; N--) {
+        for (let N:number = maxIndexToCheck; N > this.commitIndex; N--) {
             if (this.log[N - 1] && this.log[N - 1].term === this.currentTerm) {
-                let replicationCount = 1; // Count leader itself
+                let replicationCount: number = 1;
                 this.peers.forEach(peer => {
                     if ((this.matchIndex.get(peer.id) || 0) >= N) {
                         replicationCount++;
                     }
                 });
 
-                const numServers = this.peers.length + 1;
-                const majority = Math.floor(numServers / 2) + 1;
+                const numServers: number = this.peers.length + 1;
+                const majority: number = Math.floor(numServers / 2) + 1;
 
                 if (replicationCount >= majority) {
                     this.commitIndex = N;
@@ -589,12 +581,55 @@ export class RaftNode {
     }
 
     private applyCommittedEntries(): void {
-        // Apply log entries from lastApplied to commitIndex to the state machine
         while (this.lastApplied < this.commitIndex) {
             this.lastApplied++;
-            const entryToApply = this.log[this.lastApplied - 1]; // log is 0-indexed
-            console.log(`[${this.id}] Applying log entry at index ${this.lastApplied}:`, entryToApply);
+            const entryToApply = this.getLogEntry(this.lastApplied);
+            if (entryToApply) {
+                this.stateMachine.push(entryToApply.command);
+                console.log(`[${this.id}] Applied log[${this.lastApplied}] to state machine: ${JSON.stringify(entryToApply.command)}. State: ${JSON.stringify(this.stateMachine)}`);
+            } else {
+                console.error(`[${this.id}] Error: Trying to apply non-existent log entry at index ${this.lastApplied}`);
+                break;
+            }
         }
+    }
+    public handleClientCommand(command: any): Promise<any> {
+        if (this.nodeState !== NodeState.Leader) {
+            console.warn(`[${this.id}] Non-leader received client command. Ignoring. Current state: ${NodeState[this.nodeState]}`);
+            return Promise.reject(new Error(`Node ${this.getId()} is not a leader. Current leader unknown or election in progress.`));
+        }
+        const newEntry: LogEntry = { term: this.currentTerm, command: command };
+        this.log.push(newEntry);
+        this.persistState();
+        const newEntryIndex = this.getLastLogIndex();
+        console.log(`[${this.id}] Leader received command, appended to log at index ${newEntryIndex}: ${JSON.stringify(command)}`);
+        this.matchIndex.set(this.id, newEntryIndex);
+        this.peers.forEach(peer => {
+            this.sendAppendEntriesToPeer(peer.id);
+        });
+
+
+        return new Promise((resolve, reject) => {
+            const startTime = Date.now();
+            const timeoutDuration = 5000;
+            const checkCommit = () => {
+                if (this.commitIndex >= newEntryIndex) {
+                    if (this.lastApplied >= newEntryIndex) {
+                        resolve({ success: true, message: "Command committed and applied", entryIndex: newEntryIndex, leaderId: this.id });
+                    } else {
+                        if (Date.now() - startTime > timeoutDuration) reject(new Error(`Timeout waiting for command application at index ${newEntryIndex}`));
+                        else setTimeout(checkCommit, 30);
+                    }
+                } else if (this.nodeState !== NodeState.Leader || this.currentTerm !== newEntry.term) {
+                    reject(new Error(`Leadership changed or new term (current: T${this.currentTerm}, entry: T${newEntry.term}), command (idx ${newEntryIndex}) may not have been committed by this leader.`));
+                } else if (Date.now() - startTime > timeoutDuration) {
+                    reject(new Error(`Timeout waiting for command commitment at index ${newEntryIndex}`));
+                } else {
+                    setTimeout(checkCommit, 30);
+                }
+            };
+            checkCommit();
+        });
     }
 
     private sendHeartbeats(): void {
@@ -644,6 +679,18 @@ export class RaftNode {
     //     this.sendMessageToPeer(peerId, message);
     // }
 
+    private getLogEntry(index: number): LogEntry | null {
+        if (index > 0 && index <= this.log.length) {
+            return this.log[index - 1];
+        }
+        return null;
+    }
+
+    private getLogEntryTerm(index: number): number {
+        if (index === 0) return 0;
+        const entry = this.getLogEntry(index);
+        return entry ? entry.term : 0;
+    }
 
     private getLastLogIndex(): number {
         return this.log.length;
@@ -674,4 +721,18 @@ export class RaftNode {
             console.log(`[${this.id}] TCP server closed.`);
         });
     }
+    public getId(): string {
+        return this.id;
+    }
+    public getStateMachineState(): any[] {
+        return [...this.stateMachine];
+    }
+    public getCommitIndex(): number {
+        return this.commitIndex;
+    }
+    public getLog(): LogEntry[] {
+        return [...this.log];
+    }
+    public getNodeState(): NodeState { return this.nodeState; }
+    public getCurrentTerm(): number { return this.currentTerm; }
 }

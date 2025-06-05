@@ -1,5 +1,6 @@
 import { RaftNode } from './classes/RaftNode.js';
 import { exit } from 'process';
+import {NodeState} from "./enums/NodeState.js";
 
 const args = process.argv.slice(2);
 
@@ -35,3 +36,20 @@ process.on('SIGTERM', () => {
     node.stop();
     setTimeout(() => exit(0), 1000);
 });
+
+setTimeout(async () => {
+    const currentId = node.getId(); // Use the getter
+    if (node.getNodeState() === NodeState.Leader) {
+        console.log(`\n[${currentId}] This node is LEADER. Attempting to send a client command...`);
+        try {
+            const command = { action: "set", key: `messageFrom_${currentId}`, value: `Hello Raft at ${new Date().toLocaleTimeString()}` };
+            const response = await node.handleClientCommand(command);
+            console.log(`[${currentId}] Client command response:`, response);
+            console.log(`[${currentId}] State machine after command:`, node.getStateMachineState());
+        } catch (error) {
+            console.error(`[${currentId}] Error sending client command:`, error);
+        }
+    } else {
+        console.log(`\n[${currentId}] This node is ${NodeState[node.getNodeState()]}, not sending client command.`);
+    }
+}, 15000);
