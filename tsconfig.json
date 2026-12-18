@@ -1,6 +1,6 @@
 {
   "compilerOptions": {
-    "module": "esnext", // Or "es2020", "es2022", "nodenext"
+    "module": "nodenext", // Must match moduleResolution nodenext
     "moduleResolution": "nodenext", // Or "node" - "nodenext" is more modern for ESM
     "target": "es2020",
     "esModuleInterop": true,
